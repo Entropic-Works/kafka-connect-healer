@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -93,7 +94,7 @@ func TestGetClustersRedactsPasswordsWithoutChangingStoredValues(t *testing.T) {
 		strings.Contains(response.Body.String(), `"password"`) || strings.Contains(response.Body.String(), "secret") {
 		t.Fatal("GET exposed the cluster password")
 	}
-	if manager.GetClusters()["production"] != configuration {
+	if !reflect.DeepEqual(manager.GetClusters()["production"], configuration) {
 		t.Fatal("GET modified stored cluster configuration")
 	}
 }
@@ -126,7 +127,7 @@ func TestPutClusterCreatesAndCompletelyReplacesDefinition(t *testing.T) {
 		t.Fatalf("replace = %d %q", response.Code, response.Body.String())
 	}
 	expected := connectcluster.Configuration{Host: "replacement.local", Port: "8084"}
-	if manager.GetClusters()["production"] != expected {
+	if !reflect.DeepEqual(manager.GetClusters()["production"], expected) {
 		t.Fatal("PUT retained omitted values from the previous definition")
 	}
 }
@@ -195,7 +196,7 @@ func TestPutClusterRejectsInvalidDefinitionsWithoutChangingStoredValues(t *testi
 			if response.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want 400; body = %s", response.Code, response.Body.String())
 			}
-			if len(manager.GetClusters()) != 1 || manager.GetClusters()["production"] != original {
+			if len(manager.GetClusters()) != 1 || !reflect.DeepEqual(manager.GetClusters()["production"], original) {
 				t.Fatal("invalid PUT changed existing cluster configuration")
 			}
 			if strings.Contains(response.Body.String(), "private-secret") {

@@ -58,45 +58,23 @@ func TestDetermineNextActionTime(t *testing.T) {
 	}
 }
 
-func TestGetBackoffStatus(t *testing.T) {
-	taskID := 3
-	connectorStatus := Status{Attempts: 1}
-	taskStatus := Status{Attempts: 2}
-	filter := Filter{
-		BackoffStatuses: map[string]Status{
-			getKey("source-connector", nil):   connectorStatus,
-			getKey("sink-connector", &taskID): taskStatus,
-		},
-	}
-
-	if got := filter.getBackoffStatus("source-connector", nil); got != connectorStatus {
-		t.Fatalf("getBackoffStatus() = %#v, want %#v", got, connectorStatus)
-	}
-	if got := filter.getBackoffStatus("sink-connector", &taskID); got != taskStatus {
-		t.Fatalf("getBackoffStatus() = %#v, want %#v", got, taskStatus)
-	}
-}
-
-func TestUpdateBackoffStatus(t *testing.T) {
+func TestRecordAttemptKeepsConnectorAndTaskHistoryIndependent(t *testing.T) {
 	firstAttempt := time.Date(2026, time.September, 20, 12, 0, 0, 0, time.UTC)
 	secondAttempt := firstAttempt.Add(time.Minute)
-	taskID := 3
-	filter := Filter{
-		BackoffStatuses: map[string]Status{},
-	}
+	var history History
+	connector := ConnectorTarget("ConnectorName-sink-connector_TaskID-0")
+	task := TaskTarget("sink-connector", 0)
+	history.RecordAttempt(connector, firstAttempt)
+	history.RecordAttempt(task, firstAttempt)
 
-	filter.UpdateBackoffStatus(firstAttempt, "source-connector", nil)
-	filter.UpdateBackoffStatus(secondAttempt, "source-connector", nil)
-	filter.UpdateBackoffStatus(firstAttempt, "sink-connector", &taskID)
-
-	if got, want := filter.getBackoffStatus("source-connector", nil), (Status{
+	if got, want := history.RecordAttempt(connector, secondAttempt), (Status{
 		LastAttemptTime: secondAttempt,
 		Attempts:        2,
 	}); got != want {
 		t.Fatalf("connector backoff status = %#v, want %#v", got, want)
 	}
 
-	if got, want := filter.getBackoffStatus("sink-connector", &taskID), (Status{
+	if got, want := history.attempts[task], (Status{
 		LastAttemptTime: firstAttempt,
 		Attempts:        1,
 	}); got != want {
@@ -104,20 +82,19 @@ func TestUpdateBackoffStatus(t *testing.T) {
 	}
 }
 
-func TestResetBackoffStatus(t *testing.T) {
-	taskID := 3
-	filter := Filter{
-		BackoffStatuses: map[string]Status{
-			getKey("source-connector", nil):   {Attempts: 1},
-			getKey("sink-connector", &taskID): {Attempts: 1},
-		},
+func TestRetainAttempts(t *testing.T) {
+	var history History
+	connector := ConnectorTarget("source")
+	task := TaskTarget("source", 0)
+	history.RecordAttempt(connector, time.Now())
+	attempt := history.RecordAttempt(task, time.Now())
+	history.RetainAttempts(map[Target]struct{}{task: {}})
+	if len(history.attempts) != 1 || history.attempts[task] != attempt {
+		t.Fatalf("attempts = %#v, want only %#v for task", history.attempts, attempt)
 	}
-
-	filter.ResetBackoffStatus("source-connector", nil)
-	filter.ResetBackoffStatus("sink-connector", &taskID)
-
-	if len(filter.BackoffStatuses) != 0 {
-		t.Fatalf("backoff statuses = %#v, want empty map", filter.BackoffStatuses)
+	history.RetainAttempts(nil)
+	if len(history.attempts) != 0 {
+		t.Fatalf("attempts = %#v, want none", history.attempts)
 	}
 }
 
@@ -157,32 +134,18 @@ func TestIsInBackoffWindow(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			var taskID *int
+			target := ConnectorTarget("connector")
 			if test.isTask {
-				id := 1
-				taskID = &id
+				target = TaskTarget("connector", 1)
 			}
 
-			filter := Filter{
-				BackoffConfig: backoffConfig,
-				BackoffStatuses: map[string]Status{
-					getKey("connector", taskID): test.status,
-				},
+			history := History{
+				Config:   backoffConfig,
+				attempts: map[Target]Status{target: test.status},
 			}
-			if got := filter.IsInBackoffWindow("connector", taskID); got != test.expected {
+			if got := history.IsInBackoffWindow(target); got != test.expected {
 				t.Fatalf("IsInBackoffWindow() = %t, want %t", got, test.expected)
 			}
 		})
-	}
-}
-
-func TestGetKey(t *testing.T) {
-	taskID := 3
-
-	if got := getKey("source-connector", nil); got != "source-connector" {
-		t.Fatalf("getKey() = %q, want source-connector", got)
-	}
-	if got := getKey("sink-connector", &taskID); got != "ConnectorName-sink-connector_TaskID-3" {
-		t.Fatalf("getKey() = %q, want ConnectorName-sink-connector_TaskID-3", got)
 	}
 }

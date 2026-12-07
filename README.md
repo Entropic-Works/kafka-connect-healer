@@ -197,6 +197,9 @@ production:
     insecureSkipVerify: false
   authConfig:
     enabled: true
+  exclusions:
+    names: [orders-cdc]
+    classes: [io.debezium.connector.postgresql.PostgresConnector]
 staging:
   host: connect.staging.svc
 ```
@@ -266,6 +269,14 @@ For Helm deployments, mount the same files and use pod-template checksum annotat
 
 Configuration is only read at startup. Updating a mounted file does not change the running application's configuration; restart the pod to apply it. Mounting files does not require the application to access the Kubernetes API. See [ConfigMaps](https://kubernetes.io/docs/concepts/configuration/configmap/) and [Secrets](https://kubernetes.io/docs/concepts/configuration/secret/).
 
+## Restart exclusions
+
+Set `exclusions.names` or `exclusions.classes` on a cluster to skip automatic restarts for matching connectors and their tasks. Either list can match. Both lists use exact, case-sensitive values. For classes, use the value configured as `connector.class` in Kafka Connect, including the alias if the connector is configured with one. A nonempty `exclusions.classes` list requires `tls.https: true` because the class lookup retrieves full connector configurations, which may contain credentials. Name exclusions work over HTTP and HTTPS.
+
+Healer continues polling excluded connectors and logging their status and recovery. It logs skipped restarts at DEBUG and warns when an exclusion first has no match in a successful poll or loses its last match. When class exclusions are configured, Healer requests class information with the status snapshot. If a connector's class is missing, Healer skips its automatic restarts until it can check the class again.
+
+A successful poll clears backoff for every connector that matches an exclusion and for all of its tasks. After the exclusion is removed, eligible failures can be retried on the next poll. Backoff for unrelated connectors is preserved.
+
 ## Restart backoff
 
 Backoff is tracked separately for each cluster, connector restart, and task restart. Identical connector names in different clusters do not share backoff state. With exponential backoff enabled, the delay after attempt number `n` is `min(base delay × 2^(n−1), maximum delay)`. For example, the default delays begin at 20 seconds, then 40 seconds, 80 seconds, and so on up to 10 minutes. When exponential backoff is disabled, each attempt uses the base delay. Failed connectors are restarted regardless of `pollingBehavior.restartFailedTasks`; that setting controls failed tasks whose connector is running.
@@ -332,6 +343,16 @@ curl -X PUT http://localhost:8080/clusters/production \
   -H 'Content-Type: application/json' \
   -d '{"host":"connect.production.svc","port":"8083","tls":{"https":false},"authConfig":{"enabled":false}}'
 ```
+
+`PATCH /clusters/{name}/exclusions` updates restart exclusions for one cluster. Send a JSON object with `names`, `classes`, or both. Each supplied array replaces that list, an omitted array keeps its current value, and `[]` clears a list. The endpoint uses the same content type, JSON validation, and body limits as cluster PUT. Success returns `204 No Content`, and an unknown cluster returns `404`. `GET /clusters` shows the effective lists.
+
+```sh
+curl -X PATCH http://localhost:8080/clusters/production/exclusions \
+  -H 'Content-Type: application/json' \
+  -d '{"names":["orders-cdc"]}'
+```
+
+The next poll uses the updated exclusions. A cycle already in progress can finish using its previous settings. The patch keeps the cluster's current start/stop state. To keep exclusions across process restarts, set them in the startup YAML.
 
 `PUT /clusters/{name}/stop` cancels that cluster's poller and waits for it to exit, retaining its definition in `GET /clusters`. `PUT /clusters/{name}/start` resumes polling with a new client and fresh backoff history. Both endpoints require no request body or `Content-Type` and return `204 No Content`, including when the cluster is already in the requested state. Starting an already running cluster leaves its poller and backoff history unchanged. Stopping a cluster does not affect readiness or other clusters and cannot undo restart requests already accepted by Kafka Connect.
 
@@ -465,8 +486,8 @@ error counts, and missing-data alerts can be used to monitor polling activity.
 
 `healer.restart.next_attempt_time` records the backoff deadline after each poll
 with a valid status snapshot. It is zero when no attempt history exists, after
-observed recovery, or when backoff is disabled; task values are also zero when
-task restarts are disabled. Calculate remaining seconds in your telemetry platform
+observed recovery, when an exclusion matches, or when backoff is disabled.
+Task values are also zero when task restarts are disabled. Calculate remaining seconds in your telemetry platform
 as `max(0, next_attempt_time - current Unix time)`. The timestamp indicates restart
 eligibility; actual requests also depend on polling and request execution.
 

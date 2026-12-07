@@ -12,13 +12,19 @@ type AuthConfiguration struct {
 	Password string `json:"password,omitempty" yaml:"password,omitempty"`
 }
 
-// Configuration contains endpoint settings for one named cluster.
+type ExclusionsConfiguration struct {
+	Names   []string `json:"names" yaml:"names"`
+	Classes []string `json:"classes" yaml:"classes"`
+}
+
+// Configuration contains settings for one named cluster.
 // The name is the key in the cluster configuration file.
 type Configuration struct {
-	Host       string            `json:"host" yaml:"host"`
-	Port       string            `json:"port" yaml:"port"`
-	TLS        TLSConfiguration  `json:"tls" yaml:"tls"`
-	AuthConfig AuthConfiguration `json:"authConfig" yaml:"authConfig"`
+	Host       string                  `json:"host" yaml:"host"`
+	Port       string                  `json:"port" yaml:"port"`
+	TLS        TLSConfiguration        `json:"tls" yaml:"tls"`
+	AuthConfig AuthConfiguration       `json:"authConfig" yaml:"authConfig"`
+	Exclusions ExclusionsConfiguration `json:"exclusions" yaml:"exclusions"`
 }
 
 func DefaultConfiguration() Configuration {

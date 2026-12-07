@@ -14,6 +14,7 @@ import (
 	"github.com/Entropic-Works/kafka-connect-healer/internal/config"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/connectcluster"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/logging"
+	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/backoff"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/telemetry"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -143,14 +144,14 @@ func TestPollingTelemetry(t *testing.T) {
 					t.Fatalf("next attempt points = %v, want %d", points, wantPoints)
 				}
 				for _, point := range points {
-					var taskID *int
-					if value, isTask := point.Attributes.Value("task_id"); isTask {
-						id := int(value.AsInt64())
-						taskID = &id
+					target := backoff.ConnectorTarget("orders")
+					value, isTask := point.Attributes.Value("task_id")
+					if isTask {
+						target = backoff.TaskTarget("orders", int(value.AsInt64()))
 					}
 					var want float64
-					if !test.backoffDisabled && (!test.tasksDisabled || taskID == nil) {
-						if deadline := poller.backoffFilter.NextAttemptTime("orders", taskID); !deadline.IsZero() {
+					if !test.backoffDisabled && (!test.tasksDisabled || !isTask) {
+						if deadline := poller.backoffHistory.NextAttemptTime(target); !deadline.IsZero() {
 							want = float64(deadline.UnixMilli()) / 1000
 						}
 					}
