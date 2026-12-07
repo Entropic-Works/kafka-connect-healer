@@ -353,6 +353,7 @@ curl -X PATCH http://localhost:8080/clusters/production/exclusions \
 ```
 
 The next poll uses the updated exclusions. A cycle already in progress can finish using its previous settings. The patch keeps the cluster's current start/stop state. To keep exclusions across process restarts, set them in the startup YAML.
+See the [local and Kubernetes examples](examples/README.md#restart-exclusions) for a temporary maintenance exclusion and startup configuration.
 
 `PUT /clusters/{name}/stop` cancels that cluster's poller and waits for it to exit, retaining its definition in `GET /clusters`. `PUT /clusters/{name}/start` resumes polling with a new client and fresh backoff history. Both endpoints require no request body or `Content-Type` and return `204 No Content`, including when the cluster is already in the requested state. Starting an already running cluster leaves its poller and backoff history unchanged. Stopping a cluster does not affect readiness or other clusters and cannot undo restart requests already accepted by Kafka Connect.
 
@@ -487,9 +488,10 @@ error counts, and missing-data alerts can be used to monitor polling activity.
 `healer.restart.next_attempt_time` records the backoff deadline after each poll
 with a valid status snapshot. It is zero when no attempt history exists, after
 observed recovery, when an exclusion matches, or when backoff is disabled.
-Task values are also zero when task restarts are disabled. Calculate remaining seconds in your telemetry platform
-as `max(0, next_attempt_time - current Unix time)`. The timestamp indicates restart
-eligibility; actual requests also depend on polling and request execution.
+Task values are also zero when task restarts are disabled. Calculate remaining
+seconds in your telemetry platform as `max(0, next_attempt_time - current Unix time)`.
+The timestamp indicates the earliest time backoff permits a restart. Actual
+requests also depend on polling and restart eligibility.
 
 Metrics export periodically and logs export in batches using bounded buffering.
 Startup does not check destination connectivity or credentials. With no endpoint

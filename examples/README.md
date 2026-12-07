@@ -25,11 +25,39 @@ authentication; use it only on a trusted development machine/network. Credential
 belong in separate, untracked Secret overlay files, not these examples. See the
 [configuration and authentication documentation](../README.md#configuration-api).
 
+## Restart exclusions
+
+Enable the optional `exclusions` block in the cluster YAML to apply exclusions
+at startup. Replace the example entries with the connector names or configured
+`connector.class` values from your cluster. Either list can match. A match
+suppresses automatic restarts for the connector and its tasks while polling
+continues. Set `tls.https: true` and use the Kafka Connect HTTPS port before
+adding any classes. A name-only list works with the HTTP settings in the examples.
+
+For a temporary exclusion in the running `local` cluster, replace its name list
+through the control API and inspect the effective configuration.
+
+```sh
+curl -fsS -X PATCH http://localhost:8080/clusters/local/exclusions \
+  -H 'Content-Type: application/json' \
+  -d '{"names":["orders-cdc"]}'
+curl -fsS http://localhost:8080/clusters
+```
+
+For Kubernetes, use `production` in the request path after port-forwarding.
+When you finish maintenance, send the names you still want to exclude, or send
+`{"names":[]}` to clear the name list. A connector can still match a class
+exclusion. Runtime updates take effect on the next poll and last until process
+restart. Keep exclusions in the cluster YAML to apply them on every startup.
+See [the exclusions API](../README.md#cluster-management) for the full request format.
+
 ## Kubernetes
 
 Edit `kubernetes/connect-clusters.yaml` to use your Kafka Connect Service hostname.
 The Deployment uses `ghcr.io/entropic-works/kafka-connect-healer:0.0.5`, with
 unauthenticated health probes on port 8081.
+To enable exclusions, first set the Deployment image to a release that supports
+them or to an [image built from this checkout](../README.md#docker).
 
 ```sh
 kubectl kustomize examples/kubernetes
