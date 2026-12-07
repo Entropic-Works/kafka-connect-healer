@@ -77,14 +77,6 @@ func DetermineActionsForConnector(
 	return actions
 }
 
-func GenerateActionsFromStatuses(statuses map[string]status.ConnectorStatus, restartTasks bool, logger *slog.Logger) []RemediationAction {
-	var connectorActions []RemediationAction
-	for _, connectorStatus := range statuses {
-		connectorActions = append(connectorActions, DetermineActionsForConnector(connectorStatus, restartTasks, logger)...)
-	}
-	return connectorActions
-}
-
 func generateRemediationActionURL(connect requests.ConnectAPI, action RemediationAction) (string, error) {
 	switch action.Kind {
 	case RestartConnector:

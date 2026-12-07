@@ -5,10 +5,8 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -107,172 +105,139 @@ func TestPollCancellationInterruptsStatusRequest(t *testing.T) {
 	}
 }
 
-func TestFilterByBackoffs(t *testing.T) {
-	recentAttempt := time.Now().Add(-30 * time.Minute)
-	backoffConfig := config.BackoffConfiguration{BaseDelay: config.Duration(time.Hour)}
-
+func TestFilterByBackoff(t *testing.T) {
+	const source = "source-connector"
+	const sink = "sink-connector"
+	sourceRestart := actions.RemediationAction{ConnectorName: source, Kind: actions.RestartConnector}
+	taskRestart := actions.RemediationAction{ConnectorName: sink, Kind: actions.RestartTask, TaskID: 1}
+	otherTaskRestart := actions.RemediationAction{ConnectorName: sink, Kind: actions.RestartTask, TaskID: 2}
 	tests := []struct {
-		name     string
-		statuses map[string]backoff.Status
-		actions  []actions.RemediationAction
-		expected []actions.RemediationAction
+		name       string
+		attempts   []backoff.Target
+		candidates []actions.RemediationAction
+		expected   []actions.RemediationAction
 	}{
 		{
-			name: "actions without a prior attempt are retained",
-			actions: []actions.RemediationAction{
-				{ConnectorName: "source-connector", Kind: actions.RestartConnector},
-				{ConnectorName: "sink-connector", Kind: actions.RestartTask, TaskID: 1},
-			},
-			expected: []actions.RemediationAction{
-				{ConnectorName: "source-connector", Kind: actions.RestartConnector},
-				{ConnectorName: "sink-connector", Kind: actions.RestartTask, TaskID: 1},
-			},
+			name:       "actions without a prior attempt are retained",
+			candidates: []actions.RemediationAction{sourceRestart, taskRestart},
+			expected:   []actions.RemediationAction{sourceRestart, taskRestart},
 		},
 		{
-			name: "connector restart in the window is omitted",
-			statuses: map[string]backoff.Status{
-				"source-connector": {
-					LastAttemptTime: recentAttempt,
-				},
-			},
-			actions: []actions.RemediationAction{
-				{ConnectorName: "source-connector", Kind: actions.RestartConnector},
-			},
-			expected: nil,
+			name:       "connector restart in the window is omitted",
+			attempts:   []backoff.Target{backoff.ConnectorTarget(source)},
+			candidates: []actions.RemediationAction{sourceRestart},
 		},
 		{
-			name: "task restart in the window is omitted",
-			statuses: map[string]backoff.Status{
-				fmt.Sprintf(backoff.TaskKeyFormat, "sink-connector", 1): {
-					LastAttemptTime: recentAttempt,
-				},
-			},
-			actions: []actions.RemediationAction{
-				{ConnectorName: "sink-connector", Kind: actions.RestartTask, TaskID: 1},
-				{ConnectorName: "sink-connector", Kind: actions.RestartTask, TaskID: 2},
-			},
-			expected: []actions.RemediationAction{
-				{ConnectorName: "sink-connector", Kind: actions.RestartTask, TaskID: 2},
-			},
+			name:       "task restart in the window is omitted",
+			attempts:   []backoff.Target{backoff.TaskTarget(sink, 1)},
+			candidates: []actions.RemediationAction{taskRestart, otherTaskRestart},
+			expected:   []actions.RemediationAction{otherTaskRestart},
 		},
 	}
-
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			filter := backoff.Filter{
-				BackoffConfig:   backoffConfig,
-				BackoffStatuses: test.statuses,
+			history := backoff.History{Config: config.BackoffConfiguration{BaseDelay: config.Duration(time.Hour)}}
+			for _, target := range test.attempts {
+				history.RecordAttempt(target, time.Now().Add(-30*time.Minute))
 			}
-
-			if got := FilterByBackoffs(filter, test.actions, slog.Default()); !slices.Equal(got, test.expected) {
-				t.Fatalf("FilterByBackoffs() = %#v, want %#v", got, test.expected)
+			if got := filterByBackoff(&history, test.candidates, slog.Default()); !slices.Equal(got, test.expected) {
+				t.Fatalf("eligible actions = %#v, want %#v", got, test.expected)
 			}
 		})
 	}
 }
 
-func TestPruneBackoffsForMissingStatuses(t *testing.T) {
-	connectorAttempt := backoff.Status{LastAttemptTime: time.Now(), Attempts: 3}
-	taskAttempt := backoff.Status{LastAttemptTime: time.Now().Add(-time.Minute), Attempts: 2}
-	taskKey := fmt.Sprintf(backoff.TaskKeyFormat, "connector-a", 0)
+func TestPlanRestartsRetainsAttemptsForPresentUnrecoveredTargets(t *testing.T) {
+	connector := backoff.ConnectorTarget("connector-a")
+	task := backoff.TaskTarget("connector-a", 0)
 	tests := []struct {
-		name     string
-		statuses map[string]status.ConnectorStatus
-		expected map[string]backoff.Status
+		name       string
+		status     status.ConnectorStatus
+		exclusions map[string]exclusionItem
+		checkClass bool
+		retain     []backoff.Target
 	}{
 		{
-			name: "present connector and task retain their history",
-			statuses: map[string]status.ConnectorStatus{
-				"connector-a": {Name: "connector-a", Tasks: []status.TaskStatus{{ID: 0}}},
+			name: "failed targets retain their history",
+			status: status.ConnectorStatus{
+				Name: "connector-a", Connector: status.WorkerStatus{State: "FAILED"},
+				Tasks: []status.TaskStatus{{ID: 0, State: "FAILED"}},
 			},
-			expected: map[string]backoff.Status{"connector-a": connectorAttempt, taskKey: taskAttempt},
+			retain: []backoff.Target{connector, task},
 		},
 		{
-			name: "deleted connector clears connector and task history",
-			statuses: map[string]status.ConnectorStatus{
-				"connector-b": {Name: "connector-b", Tasks: []status.TaskStatus{{ID: 0}}},
-			},
-			expected: map[string]backoff.Status{},
+			name: "missing connector and task lose their history",
 		},
 		{
-			name: "deleted task clears only its own history",
-			statuses: map[string]status.ConnectorStatus{
-				"connector-a": {Name: "connector-a", Tasks: []status.TaskStatus{{ID: 1}}},
+			name: "excluded connector and task lose their history",
+			status: status.ConnectorStatus{
+				Name: "connector-a", Connector: status.WorkerStatus{State: "FAILED"}, ConnectorClass: "ExcludedClass",
+				Tasks: []status.TaskStatus{{ID: 0, State: "FAILED"}},
 			},
-			expected: map[string]backoff.Status{"connector-a": connectorAttempt},
+			exclusions: map[string]exclusionItem{"connector-a": {field: "class", value: "ExcludedClass"}},
+			checkClass: true,
 		},
 		{
-			name:     "empty successful snapshot clears all history",
-			statuses: map[string]status.ConnectorStatus{},
-			expected: map[string]backoff.Status{},
+			name: "missing task loses its history",
+			status: status.ConnectorStatus{
+				Name: "connector-a", Connector: status.WorkerStatus{State: "FAILED"},
+				Tasks: []status.TaskStatus{{ID: 1, State: "FAILED"}},
+			},
+			retain: []backoff.Target{connector},
 		},
 		{
-			name: "paused statuses are still present",
-			statuses: map[string]status.ConnectorStatus{
-				"connector-a": {
-					Name: "connector-a", Connector: status.WorkerStatus{State: "PAUSED"},
-					Tasks: []status.TaskStatus{{ID: 0, State: "PAUSED"}},
-				},
+			name: "recovered connector loses its history while its failed task keeps it",
+			status: status.ConnectorStatus{
+				Name: "connector-a", Connector: status.WorkerStatus{State: "RUNNING"},
+				Tasks: []status.TaskStatus{{ID: 0, State: "FAILED"}},
 			},
-			expected: map[string]backoff.Status{"connector-a": connectorAttempt, taskKey: taskAttempt},
+			retain: []backoff.Target{task},
+		},
+		{
+			name: "recovered task loses its history while its failed connector keeps it",
+			status: status.ConnectorStatus{
+				Name: "connector-a", Connector: status.WorkerStatus{State: "FAILED"},
+				Tasks: []status.TaskStatus{{ID: 0, State: "RUNNING"}},
+			},
+			retain: []backoff.Target{connector},
+		},
+		{
+			name: "paused targets retain their history",
+			status: status.ConnectorStatus{
+				Name: "connector-a", Connector: status.WorkerStatus{State: "PAUSED"},
+				Tasks: []status.TaskStatus{{ID: 0, State: "PAUSED"}},
+			},
+			retain: []backoff.Target{connector, task},
+		},
+		{
+			name: "unavailable class retains history pending an exclusion check",
+			status: status.ConnectorStatus{
+				Name: "connector-a", Connector: status.WorkerStatus{State: "FAILED"},
+				Tasks: []status.TaskStatus{{ID: 0, State: "FAILED"}},
+			},
+			checkClass: true,
+			retain:     []backoff.Target{connector, task},
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			filter := backoff.Filter{
-				BackoffStatuses: map[string]backoff.Status{"connector-a": connectorAttempt, taskKey: taskAttempt},
+			poller := &ConnectClusterPoller{}
+			targets := []backoff.Target{connector, task}
+			for _, target := range targets {
+				poller.backoffHistory.RecordAttempt(target, time.Now())
 			}
-			pruneBackoffsForMissingStatuses(&filter, test.statuses)
-			if !maps.Equal(filter.BackoffStatuses, test.expected) {
-				t.Fatalf("backoff statuses = %#v, want %#v", filter.BackoffStatuses, test.expected)
+			statuses := make(map[string]status.ConnectorStatus)
+			if test.status.Name != "" {
+				statuses[test.status.Name] = test.status
+			}
+			poller.planRestarts(statuses, test.exclusions, test.checkClass, true, slog.Default())
+			for _, target := range targets {
+				want := slices.Contains(test.retain, target)
+				if got := !poller.backoffHistory.NextAttemptTime(target).IsZero(); got != want {
+					t.Errorf("retained history for %+v = %t, want %t", target, got, want)
+				}
 			}
 		})
-	}
-
-	t.Run("no stored history remains unallocated", func(t *testing.T) {
-		filter := backoff.Filter{}
-		pruneBackoffsForMissingStatuses(&filter, nil)
-		if filter.BackoffStatuses != nil {
-			t.Fatalf("backoff statuses = %#v, want nil", filter.BackoffStatuses)
-		}
-	})
-}
-
-func TestResetBackoffsForHealthyStatuses(t *testing.T) {
-	filter := backoff.Filter{
-		BackoffStatuses: map[string]backoff.Status{
-			"healthy-connector": {Attempts: 1},
-			fmt.Sprintf(backoff.TaskKeyFormat, "healthy-connector", 1): {Attempts: 1},
-			fmt.Sprintf(backoff.TaskKeyFormat, "healthy-connector", 2): {Attempts: 1},
-			"failed-connector": {Attempts: 1},
-			fmt.Sprintf(backoff.TaskKeyFormat, "failed-connector", 1): {Attempts: 1},
-		},
-	}
-	connectorStatuses := map[string]status.ConnectorStatus{
-		"healthy-connector": {
-			Name:      "healthy-connector",
-			Connector: status.WorkerStatus{State: "RUNNING"},
-			Tasks: []status.TaskStatus{
-				{ID: 1, State: "RUNNING"},
-				{ID: 2, State: "FAILED"},
-			},
-		},
-		"failed-connector": {
-			Name:      "failed-connector",
-			Connector: status.WorkerStatus{State: "FAILED"},
-			Tasks:     []status.TaskStatus{{ID: 1, State: "FAILED"}},
-		},
-	}
-
-	resetBackoffsForHealthyStatuses(&filter, connectorStatuses)
-
-	expected := map[string]backoff.Status{
-		fmt.Sprintf(backoff.TaskKeyFormat, "healthy-connector", 2): {Attempts: 1},
-		"failed-connector": {Attempts: 1},
-		fmt.Sprintf(backoff.TaskKeyFormat, "failed-connector", 1): {Attempts: 1},
-	}
-	if !maps.Equal(filter.BackoffStatuses, expected) {
-		t.Fatalf("backoff statuses = %#v, want %#v", filter.BackoffStatuses, expected)
 	}
 }
 
@@ -517,10 +482,10 @@ func TestClusterPollersKeepIndependentBackoffsAndApplyApplicationUpdates(t *test
 		if posts[name] != 1 {
 			t.Fatalf("cluster %q made %d restarts, want one independent attempt", name, posts[name])
 		}
-		if poller.connectClient.HTTPClient.Timeout != 250*time.Millisecond || poller.backoffFilter.BackoffConfig.Exponential {
+		if poller.connectClient.HTTPClient.Timeout != 250*time.Millisecond || poller.backoffHistory.Config.Exponential {
 			t.Fatalf("cluster %q did not apply shared application settings", name)
 		}
-		if len(poller.backoffFilter.BackoffStatuses) != 1 || poller.backoffFilter.BackoffStatuses["shared-connector"].Attempts != 1 {
+		if poller.backoffHistory.NextAttemptTime(backoff.ConnectorTarget("shared-connector")).IsZero() {
 			t.Fatalf("cluster %q lost its independent backoff history", name)
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,8 +79,8 @@ func (handler *consoleHandler) Handle(ctx context.Context, record slog.Record) e
 	}
 	event.WriteByte('\n')
 	if len(sections) > 0 {
-		for index := len(handler.groups) - 1; index >= 0; index-- {
-			sections = []slog.Attr{slog.GroupAttrs(handler.groups[index], sections...)}
+		for _, v := range slices.Backward(handler.groups) {
+			sections = []slog.Attr{slog.GroupAttrs(v, sections...)}
 		}
 		for _, section := range sections {
 			writeSection(&event, section, 1)

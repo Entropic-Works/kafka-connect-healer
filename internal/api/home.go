@@ -40,6 +40,11 @@ func homeHandler(w http.ResponseWriter, r *http.Request) {
 			Functionality: "creates or replaces a Connect cluster and its poller",
 		},
 		{
+			Method:        "PATCH",
+			Path:          "/clusters/{name}/exclusions",
+			Functionality: "updates restart exclusions for a Connect cluster",
+		},
+		{
 			Method:        "PUT",
 			Path:          "/clusters/{name}/start",
 			Functionality: "starts polling a configured Connect cluster",

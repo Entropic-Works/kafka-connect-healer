@@ -7,3 +7,7 @@ local:
     insecureSkipVerify: false
   authConfig:
     enabled: false
+  # Use exact connector names. Class exclusions require tls.https: true.
+  # exclusions:
+  #   names: [orders-cdc]
+  #   classes: [io.debezium.connector.postgresql.PostgresConnector]
