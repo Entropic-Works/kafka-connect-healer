@@ -9,11 +9,12 @@ import (
 
 	"github.com/Entropic-Works/kafka-connect-healer/internal/connectcluster"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/actions"
+	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/exclusions"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/status"
 )
 
 func TestRestartExclusionsMatchAnyRuleAndWarnWhenUnmatched(t *testing.T) {
-	exclusions := connectcluster.ExclusionsConfiguration{
+	configuration := connectcluster.ExclusionsConfiguration{
 		Names: []string{"by-name", "missing", "missing"}, Classes: []string{"ExcludedClass", "HealthyClass"},
 	}
 	statuses := map[string]status.ConnectorStatus{
@@ -29,10 +30,10 @@ func TestRestartExclusionsMatchAnyRuleAndWarnWhenUnmatched(t *testing.T) {
 	want := []actions.RemediationAction{{ConnectorName: "allowed", Kind: actions.RestartConnector}}
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	var filter exclusionFilter
+	var filter exclusions.Filter
 	var poller ConnectClusterPoller
 	for range 2 {
-		excluded := filter.findExcluded(exclusions, statuses, logger)
+		excluded := filter.FindExcluded(configuration, statuses, logger)
 		if got := poller.planRestarts(statuses, excluded, true, true, logger); !slices.Equal(got, want) {
 			t.Fatalf("eligible actions = %+v, want %+v", got, want)
 		}
@@ -47,11 +48,11 @@ func TestRestartExclusionsMatchAnyRuleAndWarnWhenUnmatched(t *testing.T) {
 	}
 
 	statuses["missing"] = status.ConnectorStatus{ConnectorClass: "OtherClass"}
-	filter.findExcluded(exclusions, statuses, logger)
+	filter.FindExcluded(configuration, statuses, logger)
 	delete(statuses, "missing")
 	delete(statuses, "healthy")
 	logs.Reset()
-	filter.findExcluded(exclusions, statuses, logger)
+	filter.FindExcluded(configuration, statuses, logger)
 	if strings.Count(logs.String(), "level=WARN") != 2 || !strings.Contains(logs.String(), "exclusion_field=class exclusion_value=HealthyClass") {
 		t.Fatalf("expected warnings when the name and class lose their matches: %s", &logs)
 	}

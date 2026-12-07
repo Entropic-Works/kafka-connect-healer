@@ -21,6 +21,7 @@ import (
 	"github.com/Entropic-Works/kafka-connect-healer/internal/connectcluster"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/actions"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/backoff"
+	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/exclusions"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/status"
 )
 
@@ -153,7 +154,7 @@ func TestPlanRestartsRetainsAttemptsForPresentUnrecoveredTargets(t *testing.T) {
 	tests := []struct {
 		name       string
 		status     status.ConnectorStatus
-		exclusions map[string]exclusionItem
+		excluded   map[string]exclusions.Match
 		checkClass bool
 		retain     []backoff.Target
 	}{
@@ -174,7 +175,7 @@ func TestPlanRestartsRetainsAttemptsForPresentUnrecoveredTargets(t *testing.T) {
 				Name: "connector-a", Connector: status.WorkerStatus{State: "FAILED"}, ConnectorClass: "ExcludedClass",
 				Tasks: []status.TaskStatus{{ID: 0, State: "FAILED"}},
 			},
-			exclusions: map[string]exclusionItem{"connector-a": {field: "class", value: "ExcludedClass"}},
+			excluded:   map[string]exclusions.Match{"connector-a": {Field: "class", Value: "ExcludedClass"}},
 			checkClass: true,
 		},
 		{
@@ -230,7 +231,7 @@ func TestPlanRestartsRetainsAttemptsForPresentUnrecoveredTargets(t *testing.T) {
 			if test.status.Name != "" {
 				statuses[test.status.Name] = test.status
 			}
-			poller.planRestarts(statuses, test.exclusions, test.checkClass, true, slog.Default())
+			poller.planRestarts(statuses, test.excluded, test.checkClass, true, slog.Default())
 			for _, target := range targets {
 				want := slices.Contains(test.retain, target)
 				if got := !poller.backoffHistory.NextAttemptTime(target).IsZero(); got != want {
