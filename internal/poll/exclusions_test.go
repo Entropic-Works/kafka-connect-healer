@@ -40,7 +40,7 @@ func TestRestartExclusionsMatchAnyRuleAndWarnWhenUnmatched(t *testing.T) {
 	if strings.Count(logs.String(), "level=WARN") != 1 || !strings.Contains(logs.String(), "exclusion_field=name exclusion_value=missing") {
 		t.Fatalf("expected one warning for the unmatched name: %s", &logs)
 	}
-	for _, field := range []string{"connector=by-name matched_by=name", "connector=by-class matched_by=class exclusion_value=ExcludedClass", "connector class is unavailable"} {
+	for _, field := range []string{"connector=by-name matched_by=name", "connector=by-class task_id=3 matched_by=class exclusion_value=ExcludedClass", "connector class is unavailable"} {
 		if !strings.Contains(logs.String(), field) {
 			t.Fatalf("missing %q in logs: %s", field, &logs)
 		}

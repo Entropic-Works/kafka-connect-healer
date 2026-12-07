@@ -50,29 +50,33 @@ func DetermineActionsForConnector(
 	restartTasks bool,
 	logger *slog.Logger,
 ) []RemediationAction {
+	state := connectorStatus.Connector.State
+	if strings.EqualFold(state, "FAILED") {
+		action := RemediationAction{ConnectorName: connectorStatus.Name, Kind: RestartConnector}
+		action.Logger(logger).Debug("remediation action determined")
+		return []RemediationAction{action}
+	}
+	running := strings.EqualFold(state, "RUNNING")
+	if !running {
+		logger.Debug("connector is not eligible for remediation", "connector", connectorStatus.Name, "state", state)
+	}
 	var actions []RemediationAction
-	if strings.EqualFold(connectorStatus.Connector.State, "RUNNING") {
-		if restartTasks {
-			for _, task := range connectorStatus.Tasks {
-				if strings.EqualFold(task.State, "FAILED") {
-					actions = append(actions, RemediationAction{
-						ConnectorName: connectorStatus.Name,
-						Kind:          RestartTask,
-						TaskID:        task.ID,
-					})
-					actions[len(actions)-1].Logger(logger).Debug("remediation action determined")
-				}
-			}
+	for _, task := range connectorStatus.Tasks {
+		if !strings.EqualFold(task.State, "FAILED") {
+			continue
 		}
-	} else if strings.EqualFold(connectorStatus.Connector.State, "FAILED") {
-		actions = append(actions, RemediationAction{
-			ConnectorName: connectorStatus.Name,
-			Kind:          RestartConnector,
-			TaskID:        0,
-		})
-		actions[len(actions)-1].Logger(logger).Debug("remediation action determined")
-	} else {
-		logger.Debug("connector is not eligible for remediation", "connector", connectorStatus.Name, "state", connectorStatus.Connector.State)
+		action := RemediationAction{ConnectorName: connectorStatus.Name, Kind: RestartTask, TaskID: task.ID}
+		switch {
+		case !running:
+			action.Logger(logger).Debug("task restart skipped because the connector is not running", "state", state,
+				"decision", "skip", "reason", "connector_not_running")
+		case !restartTasks:
+			action.Logger(logger).Debug("task restart skipped because failed task restarts are disabled",
+				"decision", "skip", "reason", "task_restarts_disabled")
+		default:
+			action.Logger(logger).Debug("remediation action determined")
+			actions = append(actions, action)
+		}
 	}
 	return actions
 }

@@ -24,20 +24,14 @@ func (settings *clusterSettings) snapshot() connectcluster.Configuration {
 	return settings.configuration
 }
 
-func (settings *clusterSettings) patchExclusions(patch connectcluster.ExclusionsConfiguration) (bool, error) {
+func (settings *clusterSettings) applyPatch(patch connectcluster.ConfigurationPatch) (bool, error) {
 	settings.mutex.Lock()
 	defer settings.mutex.Unlock()
-	updated := settings.configuration
-	if patch.Names != nil {
-		updated.Exclusions.Names = patch.Names
-	}
-	if patch.Classes != nil {
-		updated.Exclusions.Classes = patch.Classes
-	}
-	if err := connectcluster.ValidateConfiguration(updated); err != nil {
+	updated, err := patch.Apply(settings.configuration)
+	if err != nil {
 		return false, err
 	}
-	if equalExclusions(settings.configuration.Exclusions, updated.Exclusions) {
+	if equalClusterConfigurations(settings.configuration, updated) {
 		return false, nil
 	}
 	settings.configuration = cloneClusterConfiguration(updated)
@@ -51,10 +45,6 @@ func cloneClusterConfiguration(configuration connectcluster.Configuration) conne
 }
 
 func equalClusterConfigurations(a, b connectcluster.Configuration) bool {
-	return a.Host == b.Host && a.Port == b.Port && a.TLS == b.TLS && a.AuthConfig == b.AuthConfig &&
-		equalExclusions(a.Exclusions, b.Exclusions)
-}
-
-func equalExclusions(a, b connectcluster.ExclusionsConfiguration) bool {
-	return slices.Equal(a.Names, b.Names) && slices.Equal(a.Classes, b.Classes)
+	return a.Host == b.Host && a.Port == b.Port && a.DryRun == b.DryRun && a.TLS == b.TLS && a.AuthConfig == b.AuthConfig &&
+		slices.Equal(a.Exclusions.Names, b.Exclusions.Names) && slices.Equal(a.Exclusions.Classes, b.Exclusions.Classes)
 }

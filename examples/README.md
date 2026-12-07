@@ -1,8 +1,8 @@
 # Examples
 
-Run these commands from the repository root. These examples actually restart failed
-connectors/tasks when a reachable Kafka Connect cluster is configured; start against
-a non-production cluster first.
+Run these commands from the repository root. The examples send restart requests by
+default. Enable [dry-run mode](#dry-run-mode) before starting if you want to preview
+the decisions.
 
 ## Local binary
 
@@ -25,6 +25,32 @@ authentication; use it only on a trusted development machine/network. Credential
 belong in separate, untracked Secret overlay files, not these examples. See the
 [configuration and authentication documentation](../README.md#configuration-api).
 
+## Dry-run mode
+
+To preview restart decisions at startup, uncomment `dryRun: true` for the cluster
+in `connect-clusters.yaml` or `kubernetes/connect-clusters.yaml`. Set
+`loggingConfig.level` to `DEBUG` in the corresponding `application.yaml`.
+Look for `dry_run=true` in the logs. The decision explains why each failed target
+would be restarted or skipped.
+
+For a running local instance, enable dry-run mode and DEBUG logging through the
+control API. The next poll uses the new mode.
+
+```sh
+curl -fsS -X PATCH http://localhost:8080/clusters/local/config \
+  -H 'Content-Type: application/json' \
+  -d '{"dryRun":true}'
+curl -fsS -X PATCH http://localhost:8080/config \
+  -H 'Content-Type: application/json' \
+  -d '{"loggingConfig":{"level":"DEBUG"}}'
+curl -fsS http://localhost:8080/clusters
+```
+
+For Kubernetes, use `production` in the request path after port-forwarding and
+view logs with `kubectl logs -f deployment/kafka-connect-healer`. To resume
+automatic restarts, send `{"dryRun":false}` to the same cluster config endpoint. Keep the
+setting in the cluster YAML to apply it on every startup.
+
 ## Restart exclusions
 
 Enable the optional `exclusions` block in the cluster YAML to apply exclusions
@@ -38,26 +64,26 @@ For a temporary exclusion in the running `local` cluster, replace its name list
 through the control API and inspect the effective configuration.
 
 ```sh
-curl -fsS -X PATCH http://localhost:8080/clusters/local/exclusions \
+curl -fsS -X PATCH http://localhost:8080/clusters/local/config \
   -H 'Content-Type: application/json' \
-  -d '{"names":["orders-cdc"]}'
+  -d '{"exclusions":{"names":["orders-cdc"]}}'
 curl -fsS http://localhost:8080/clusters
 ```
 
 For Kubernetes, use `production` in the request path after port-forwarding.
 When you finish maintenance, send the names you still want to exclude, or send
-`{"names":[]}` to clear the name list. A connector can still match a class
+`{"exclusions":{"names":[]}}` to clear the name list. A connector can still match a class
 exclusion. Runtime updates take effect on the next poll and last until process
 restart. Keep exclusions in the cluster YAML to apply them on every startup.
-See [the exclusions API](../README.md#cluster-management) for the full request format.
+See [the cluster configuration API](../README.md#cluster-management) for the full request format.
 
 ## Kubernetes
 
 Edit `kubernetes/connect-clusters.yaml` to use your Kafka Connect Service hostname.
 The Deployment uses `ghcr.io/entropic-works/kafka-connect-healer:0.0.5`, with
 unauthenticated health probes on port 8081.
-To enable exclusions, first set the Deployment image to a release that supports
-them or to an [image built from this checkout](../README.md#docker).
+To use dry-run mode or restart exclusions, set the Deployment image to a release
+that supports those settings or to an [image built from this checkout](../README.md#docker).
 
 ```sh
 kubectl kustomize examples/kubernetes

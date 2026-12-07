@@ -187,14 +187,18 @@ func TestClusterManagerClearsBackoffOnlyForExcludedConnectors(t *testing.T) {
 		t.Fatalf("initial restarts = %q, want %q", initialRestarts, want)
 	}
 	worker := testWorker(manager, "production")
-	if err := manager.PatchClusterExclusions("production", connectcluster.ExclusionsConfiguration{Classes: []string{"BlockedClass"}}); err != nil {
+	if err := manager.PatchClusterConfig("production", connectcluster.ConfigurationPatch{
+		Exclusions: connectcluster.ExclusionsConfiguration{Classes: []string{"BlockedClass"}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	waitForPoll(expanded, statusOnly)
 	if got := nextRequest(); got != expanded {
 		t.Fatalf("unexpected request while the task was excluded: %s", got)
 	}
-	if err := manager.PatchClusterExclusions("production", connectcluster.ExclusionsConfiguration{Classes: []string{}}); err != nil {
+	if err := manager.PatchClusterConfig("production", connectcluster.ConfigurationPatch{
+		Exclusions: connectcluster.ExclusionsConfiguration{Classes: []string{}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if testWorker(manager, "production") != worker {

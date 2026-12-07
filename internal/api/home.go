@@ -41,8 +41,8 @@ func homeHandler(w http.ResponseWriter, r *http.Request) {
 		},
 		{
 			Method:        "PATCH",
-			Path:          "/clusters/{name}/exclusions",
-			Functionality: "updates restart exclusions for a Connect cluster",
+			Path:          "/clusters/{name}/config",
+			Functionality: "updates dry-run mode and restart exclusions for a Connect cluster",
 		},
 		{
 			Method:        "PUT",

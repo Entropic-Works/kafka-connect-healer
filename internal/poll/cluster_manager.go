@@ -112,9 +112,8 @@ func (manager *ClusterManager) PutCluster(name string, configuration connectclus
 	return !exists, nil
 }
 
-// PatchClusterExclusions replaces the supplied lists without replacing the poller.
-// A nil slice means the list was omitted and an empty slice clears it.
-func (manager *ClusterManager) PatchClusterExclusions(name string, patch connectcluster.ExclusionsConfiguration) error {
+// PatchClusterConfig applies settings that can change without replacing the poller.
+func (manager *ClusterManager) PatchClusterConfig(name string, patch connectcluster.ConfigurationPatch) error {
 	manager.lifecycleMutex.Lock()
 	defer manager.lifecycleMutex.Unlock()
 	if manager.closed || manager.applicationContext.Err() != nil {
@@ -126,12 +125,12 @@ func (manager *ClusterManager) PatchClusterExclusions(name string, patch connect
 	if !exists {
 		return ErrClusterNotFound
 	}
-	changed, err := worker.settings.patchExclusions(patch)
+	changed, err := worker.settings.applyPatch(patch)
 	if err != nil {
 		return err
 	}
 	if changed {
-		manager.logClusters("Connect cluster exclusions updated", slog.String("connect_cluster", name))
+		manager.logClusters("Connect cluster configuration updated", slog.String("connect_cluster", name))
 	}
 	return nil
 }

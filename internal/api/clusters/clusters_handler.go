@@ -52,12 +52,12 @@ func (handler *ClustersHandler) PutCluster(w http.ResponseWriter, r *http.Reques
 	writeClusterLifecycleResponse(w, err)
 }
 
-func (handler *ClustersHandler) PatchExclusions(w http.ResponseWriter, r *http.Request) {
-	var patch connectcluster.ExclusionsConfiguration
-	if !readClusterJSON(w, r, "exclusions patch", &patch) {
+func (handler *ClustersHandler) PatchClusterConfig(w http.ResponseWriter, r *http.Request) {
+	var patch connectcluster.ConfigurationPatch
+	if !readClusterJSON(w, r, "cluster configuration patch", &patch) {
 		return
 	}
-	writeClusterLifecycleResponse(w, handler.manager.PatchClusterExclusions(r.PathValue("name"), patch))
+	writeClusterLifecycleResponse(w, handler.manager.PatchClusterConfig(r.PathValue("name"), patch))
 }
 
 func readClusterJSON(w http.ResponseWriter, r *http.Request, description string, destination any) bool {
