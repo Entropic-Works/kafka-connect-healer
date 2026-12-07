@@ -202,6 +202,7 @@ production:
     classes: [io.debezium.connector.postgresql.PostgresConnector]
 staging:
   host: connect.staging.svc
+  dryRun: true
 ```
 
 The map key identifies the cluster; there is no separate `name` field. When a cluster base file is supplied, only its entries and those added by its overlay are created. Each new cluster starts with endpoint defaults, so the staging entry above retains port `8083` and disables HTTPS and authentication.
@@ -233,6 +234,7 @@ The available settings and defaults are:
 | --- | --- |
 | `<cluster>.host` | `localhost` |
 | `<cluster>.port` | `"8083"` |
+| `<cluster>.dryRun` | `false` |
 | `<cluster>.tls.https` | `false` |
 | `<cluster>.tls.insecureSkipVerify` | `false` |
 | `<cluster>.authConfig.enabled` | `false` |
@@ -276,6 +278,12 @@ Set `exclusions.names` or `exclusions.classes` on a cluster to skip automatic re
 Healer continues polling excluded connectors and logging their status and recovery. It logs skipped restarts at DEBUG and warns when an exclusion first has no match in a successful poll or loses its last match. When class exclusions are configured, Healer requests class information with the status snapshot. If a connector's class is missing, Healer skips its automatic restarts until it can check the class again.
 
 A successful poll clears backoff for every connector that matches an exclusion and for all of its tasks. After the exclusion is removed, eligible failures can be retried on the next poll. Backoff for unrelated connectors is preserved.
+
+## Dry-run mode
+
+Set `dryRun: true` on a cluster to preview automatic restarts. Healer keeps polling, applies the same restart rules, and skips sending restart requests. Simulated restarts never count as attempts or increase backoff. Existing backoff still applies and is cleared on recovery, disappearance, or exclusion as usual.
+
+Set `loggingConfig.level: DEBUG` in the application configuration to see the decisions. Each decision includes `dry_run=true`, the cluster, the connector, the task ID for a task restart, and the reason it would restart or skip the target. A failed connector is evaluated as one restart that includes its failed tasks. See the [local and Kubernetes examples](examples/README.md#dry-run-mode).
 
 ## Restart backoff
 
@@ -344,16 +352,17 @@ curl -X PUT http://localhost:8080/clusters/production \
   -d '{"host":"connect.production.svc","port":"8083","tls":{"https":false},"authConfig":{"enabled":false}}'
 ```
 
-`PATCH /clusters/{name}/exclusions` updates restart exclusions for one cluster. Send a JSON object with `names`, `classes`, or both. Each supplied array replaces that list, an omitted array keeps its current value, and `[]` clears a list. The endpoint uses the same content type, JSON validation, and body limits as cluster PUT. Success returns `204 No Content`, and an unknown cluster returns `404`. `GET /clusters` shows the effective lists.
+`PATCH /clusters/{name}/config` updates a cluster's `dryRun` setting, `exclusions`, or both in one request. Omitted fields keep their current values. Each supplied `exclusions.names` or `exclusions.classes` array replaces that list, and `[]` clears it. Use cluster PUT for changes to the endpoint, TLS, or credentials.
 
 ```sh
-curl -X PATCH http://localhost:8080/clusters/production/exclusions \
+curl -X PATCH http://localhost:8080/clusters/production/config \
   -H 'Content-Type: application/json' \
-  -d '{"names":["orders-cdc"]}'
+  -d '{"dryRun":true,"exclusions":{"names":["orders-cdc"]}}'
 ```
 
-The next poll uses the updated exclusions. A cycle already in progress can finish using its previous settings. The patch keeps the cluster's current start/stop state. To keep exclusions across process restarts, set them in the startup YAML.
-See the [local and Kubernetes examples](examples/README.md#restart-exclusions) for a temporary maintenance exclusion and startup configuration.
+The endpoint uses the same content type, JSON validation, and body limits as cluster PUT. Healer validates the merged settings together before applying any changes. Success returns `204 No Content`, and an unknown cluster returns `404`. `GET /clusters` shows the effective settings.
+
+The next poll uses the updated settings. A cycle already in progress can finish using its previous settings. The patch keeps the existing poller and start/stop state. Send `{"dryRun":false}` to resume automatic restarts for eligible targets. Set these fields in the startup YAML to keep them across process restarts. See the [local and Kubernetes examples](examples/README.md#dry-run-mode).
 
 `PUT /clusters/{name}/stop` cancels that cluster's poller and waits for it to exit, retaining its definition in `GET /clusters`. `PUT /clusters/{name}/start` resumes polling with a new client and fresh backoff history. Both endpoints require no request body or `Content-Type` and return `204 No Content`, including when the cluster is already in the requested state. Starting an already running cluster leaves its poller and backoff history unchanged. Stopping a cluster does not affect readiness or other clusters and cannot undo restart requests already accepted by Kafka Connect.
 

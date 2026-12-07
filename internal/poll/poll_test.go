@@ -279,17 +279,7 @@ func TestPollRemediationAndBackoffLifecycle(t *testing.T) {
 		}
 	}))
 
-	ctx, cancel := context.WithCancel(context.Background())
-	finished := make(chan struct{})
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-finished:
-		case <-time.After(2 * time.Second):
-			t.Error("Poll did not stop after cancellation")
-		}
-		server.Close()
-	})
+	t.Cleanup(server.Close)
 
 	serverURL, err := url.Parse(server.URL)
 	if err != nil {
@@ -298,6 +288,7 @@ func TestPollRemediationAndBackoffLifecycle(t *testing.T) {
 
 	clusterConfiguration := connectcluster.Configuration{
 		Host: serverURL.Hostname(), Port: serverURL.Port(), TLS: connectcluster.TLSConfiguration{HTTPS: serverURL.Scheme == "https"},
+		DryRun: true,
 	}
 	pollConfig := config.ApplicationConfiguration{
 		CommunicationConfig: config.CommunicationConfiguration{RequestTimeout: config.Duration(time.Second)},
@@ -311,10 +302,17 @@ func TestPollRemediationAndBackoffLifecycle(t *testing.T) {
 			},
 		},
 	}
-	go func() {
-		NewConnectClusterPoller("test", clusterConfiguration).Poll(ctx, config.NewManager(pollConfig))
-		close(finished)
-	}()
+	manager, err := NewClusterManager(t.Context(), config.NewManager(pollConfig), map[string]connectcluster.Configuration{"test": clusterConfiguration})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	setDryRun := func(enabled bool) {
+		t.Helper()
+		if err := manager.PatchClusterConfig("test", connectcluster.ConfigurationPatch{DryRun: &enabled}); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	readRequest := func() string {
 		t.Helper()
@@ -357,7 +355,15 @@ func TestPollRemediationAndBackoffLifecycle(t *testing.T) {
 		"/connectors/connector-a/restart?includeTasks=true&onlyFailed=true",
 		"/connectors/connector-b/tasks/2/restart",
 	}
+	checkCycle("dry run on startup", statusResponse{http.StatusOK, failedStatuses}, nil)
+	setDryRun(false)
+	checkCycle("in-progress dry run keeps its settings", statusResponse{http.StatusOK, failedStatuses}, nil)
 	checkCycle("initial failure", statusResponse{http.StatusOK, failedStatuses}, restarts)
+	setDryRun(true)
+	checkCycle("in-progress active cycle is in backoff", statusResponse{http.StatusOK, failedStatuses}, nil)
+	checkCycle("dry run respects existing backoff", statusResponse{http.StatusOK, failedStatuses}, nil)
+	setDryRun(false)
+	checkCycle("in-progress dry run is in backoff", statusResponse{http.StatusOK, failedStatuses}, nil)
 	checkCycle("failed statuses remain in backoff", statusResponse{http.StatusOK, failedStatuses}, nil)
 	checkCycle("healthy statuses clear backoff", statusResponse{http.StatusOK, healthyStatuses}, nil)
 	checkCycle("new failures are restarted", statusResponse{http.StatusOK, failedStatuses}, restarts)

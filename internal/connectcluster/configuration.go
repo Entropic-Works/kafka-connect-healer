@@ -22,9 +22,30 @@ type ExclusionsConfiguration struct {
 type Configuration struct {
 	Host       string                  `json:"host" yaml:"host"`
 	Port       string                  `json:"port" yaml:"port"`
+	DryRun     bool                    `json:"dryRun" yaml:"dryRun"`
 	TLS        TLSConfiguration        `json:"tls" yaml:"tls"`
 	AuthConfig AuthConfiguration       `json:"authConfig" yaml:"authConfig"`
 	Exclusions ExclusionsConfiguration `json:"exclusions" yaml:"exclusions"`
+}
+
+// ConfigurationPatch covers settings the poller can apply between cycles.
+type ConfigurationPatch struct {
+	DryRun     *bool                   `json:"dryRun"`
+	Exclusions ExclusionsConfiguration `json:"exclusions"`
+}
+
+// Apply merges supplied fields and validates the complete definition.
+func (patch ConfigurationPatch) Apply(configuration Configuration) (Configuration, error) {
+	if patch.DryRun != nil {
+		configuration.DryRun = *patch.DryRun
+	}
+	if patch.Exclusions.Names != nil {
+		configuration.Exclusions.Names = patch.Exclusions.Names
+	}
+	if patch.Exclusions.Classes != nil {
+		configuration.Exclusions.Classes = patch.Exclusions.Classes
+	}
+	return configuration, ValidateConfiguration(configuration)
 }
 
 func DefaultConfiguration() Configuration {

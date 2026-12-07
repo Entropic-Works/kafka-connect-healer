@@ -85,6 +85,25 @@ func TestLoadFilesWithoutBaseUsesDefaultCluster(t *testing.T) {
 	}
 }
 
+func TestLoadFilesDryRunPerCluster(t *testing.T) {
+	base := writeConfigFile(t, "production: {host: connect1, dryRun: true}\nstaging: {host: connect2}")
+	clusters, err := LoadFiles(base, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !clusters["production"].DryRun || clusters["staging"].DryRun {
+		t.Fatalf("unexpected dry-run settings: %+v", clusters)
+	}
+	overlay := writeConfigFile(t, "production: {dryRun: false}")
+	clusters, err = LoadFiles(base, overlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clusters["production"].DryRun {
+		t.Fatal("overlay did not disable dry-run mode")
+	}
+}
+
 func TestLoadFilesOverlaysExclusionsPerList(t *testing.T) {
 	base := writeConfigFile(t, "production: {tls: {https: true}, exclusions: {names: [orders], classes: [PostgresConnector]}}")
 	overlay := writeConfigFile(t, "production: {exclusions: {names: []}}")

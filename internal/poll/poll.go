@@ -78,7 +78,9 @@ func (poller *ConnectClusterPoller) Poll(ctx context.Context, configurationManag
 
 		case <-ticker.C:
 			cycleStarted := time.Now()
-			exclusions := poller.settings.snapshot().Exclusions
+			cluster := poller.settings.snapshot()
+			logger := logger.With("dry_run", cluster.DryRun)
+			exclusions := cluster.Exclusions
 			checkClass := len(exclusions.Classes) > 0
 			connectorStatuses, err := status.FindConnectorStatuses(ctx, poller.connectClient, checkClass)
 			if err != nil {
@@ -105,6 +107,10 @@ func (poller *ConnectClusterPoller) Poll(ctx context.Context, configurationManag
 				if ctx.Err() != nil {
 					metrics.RecordCycle(ctx, cycleStarted, "canceled")
 					return
+				}
+				if cluster.DryRun {
+					remediationAction.Logger(logger).Debug("dry run would restart", "decision", "restart", "reason", "failed")
+					continue
 				}
 				actionStarted := time.Now()
 				result, err := actions.TakeAction(ctx, remediationAction, poller.connectClient, logger)
@@ -218,23 +224,28 @@ func (poller *ConnectClusterPoller) planRestarts(
 	retained := make(map[backoff.Target]struct{})
 	var candidates []actions.RemediationAction
 	for name, connector := range statuses {
-		if match, matched := excluded[name]; matched {
-			logger.Debug("connector excluded from automatic restarts", "connector", name, "matched_by", match.field, "exclusion_value", match.value)
-			continue
-		}
-		if !strings.EqualFold(connector.Connector.State, "RUNNING") {
-			retained[backoff.ConnectorTarget(name)] = struct{}{}
-		}
-		for _, task := range connector.Tasks {
-			if !strings.EqualFold(task.State, "RUNNING") {
-				retained[backoff.TaskTarget(name, task.ID)] = struct{}{}
+		match, matched := excluded[name]
+		if !matched {
+			if !strings.EqualFold(connector.Connector.State, "RUNNING") {
+				retained[backoff.ConnectorTarget(name)] = struct{}{}
+			}
+			for _, task := range connector.Tasks {
+				if !strings.EqualFold(task.State, "RUNNING") {
+					retained[backoff.TaskTarget(name, task.ID)] = struct{}{}
+				}
 			}
 		}
-		if checkClass && strings.TrimSpace(connector.ConnectorClass) == "" {
-			logger.Debug("automatic restarts skipped because connector class is unavailable", "connector", name)
-			continue
+		for _, action := range actions.DetermineActionsForConnector(connector, restartTasks, logger) {
+			switch {
+			case matched:
+				action.Logger(logger).Debug("connector excluded from automatic restarts", "matched_by", match.field, "exclusion_value", match.value,
+					"decision", "skip", "reason", "excluded")
+			case checkClass && strings.TrimSpace(connector.ConnectorClass) == "":
+				action.Logger(logger).Debug("automatic restarts skipped because connector class is unavailable", "decision", "skip", "reason", "class_unavailable")
+			default:
+				candidates = append(candidates, action)
+			}
 		}
-		candidates = append(candidates, actions.DetermineActionsForConnector(connector, restartTasks, logger)...)
 	}
 	poller.backoffHistory.RetainAttempts(retained)
 	return candidates
@@ -267,7 +278,7 @@ func filterByBackoff(history *backoff.History, candidates []actions.RemediationA
 		if action.Kind == actions.RestartTask {
 			message = "task restart skipped because it is in the backoff window"
 		}
-		action.Logger(logger).Debug(message)
+		action.Logger(logger).Debug(message, "decision", "skip", "reason", "backoff")
 	}
 	return eligible
 }
