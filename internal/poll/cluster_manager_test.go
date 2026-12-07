@@ -1,13 +1,20 @@
 package poll
 
 import (
+	"bytes"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -63,7 +70,7 @@ func TestClusterManagerCreateNoOpAndInvalidReplacement(t *testing.T) {
 	if _, err := manager.PutCluster(" ", original); err == nil {
 		t.Fatal("blank cluster name was accepted")
 	}
-	if testWorker(manager, "production") != worker || manager.GetClusters()["production"] != original {
+	if testWorker(manager, "production") != worker || !reflect.DeepEqual(manager.GetClusters()["production"], original) {
 		t.Fatal("invalid PUT changed the current worker")
 	}
 	select {
@@ -118,8 +125,176 @@ func TestClusterManagerPollsAndRestartsOverAuthenticatedHTTP(t *testing.T) {
 			t.Fatalf("timed out waiting for %s", want)
 		}
 	}
-	if manager.GetClusters()["production"] != cluster {
+	if !reflect.DeepEqual(manager.GetClusters()["production"], cluster) {
 		t.Fatal("HTTP cluster authentication changed during polling")
+	}
+}
+
+func TestClusterManagerWarnsAboutInsecureConnectionsWhenApplied(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		https      bool
+		auth       bool
+		skipVerify bool
+		warnings   int
+	}{
+		{name: "authenticated HTTP", auth: true, warnings: 2},
+		{name: "authenticated HTTPS", https: true, auth: true},
+		{name: "unauthenticated HTTP"},
+		{name: "unauthenticated HTTPS", https: true},
+		{name: "unverified authenticated HTTPS", https: true, auth: true, skipVerify: true, warnings: 2},
+		{name: "unverified unauthenticated HTTPS", https: true, skipVerify: true, warnings: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var output bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelWarn})))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+			cluster := connectcluster.DefaultConfiguration()
+			cluster.TLS = connectcluster.TLSConfiguration{HTTPS: test.https, InsecureSkipVerify: test.skipVerify}
+			cluster.AuthConfig = connectcluster.AuthConfiguration{Enabled: test.auth, Username: "private-user", Password: "private-password"}
+			configuration := config.DefaultConfiguration()
+			configuration.PollingBehavior.Interval = config.Duration(time.Hour)
+			manager, err := NewClusterManager(t.Context(), config.NewManager(configuration), map[string]connectcluster.Configuration{"production": cluster})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(manager.Close)
+			if _, err := manager.PutCluster("production", cluster); err != nil {
+				t.Fatal(err)
+			}
+			invalid := cluster
+			invalid.Port = "0"
+			if _, err := manager.PutCluster("production", invalid); err == nil {
+				t.Fatal("invalid replacement was accepted")
+			}
+			other := connectcluster.DefaultConfiguration()
+			other.Host = "staging.local"
+			if _, err := manager.PutCluster("staging", other); err != nil {
+				t.Fatal(err)
+			}
+			cluster.Host = "replacement.local"
+			if _, err := manager.PutCluster("production", cluster); err != nil {
+				t.Fatal(err)
+			}
+			manager.Close()
+			if strings.Contains(output.String(), "private-user") || strings.Contains(output.String(), "private-password") {
+				t.Fatal("warning exposed credentials")
+			}
+			lines := strings.FieldsFunc(output.String(), func(character rune) bool { return character == '\n' })
+			if len(lines) != test.warnings {
+				t.Fatalf("warning count = %d, want %d; logs: %s", len(lines), test.warnings, output.String())
+			}
+			for i, line := range lines {
+				var event map[string]any
+				if err := json.Unmarshal([]byte(line), &event); err != nil {
+					t.Fatal(err)
+				}
+				host := "localhost"
+				if i == 1 {
+					host = cluster.Host
+				}
+				scheme := "http"
+				message := "Connect Basic Auth is enabled over HTTP; credentials are sent without transport encryption"
+				if test.skipVerify {
+					scheme = "https"
+					message = "Connect TLS certificate verification is disabled; server certificate chain and hostname are not verified"
+				}
+				if event["level"] != "WARN" || event["connect_cluster"] != "production" ||
+					event["endpoint"] != scheme+"://"+net.JoinHostPort(host, cluster.Port) ||
+					event["msg"] != message {
+					t.Fatalf("unexpected warning: %v", event)
+				}
+			}
+		})
+	}
+}
+
+func TestClusterManagerClearsBackoffOnlyForExcludedConnectors(t *testing.T) {
+	requests := make(chan string, 32)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case requests <- r.Method + " " + r.URL.RequestURI():
+		case <-r.Context().Done():
+			return
+		}
+		if r.Method == http.MethodGet {
+			io.WriteString(w, `{
+				"blocked":{"status":{"name":"blocked","connector":{"state":"RUNNING"},"tasks":[{"id":0,"state":"FAILED"}]},"info":{"config":{"connector.class":"BlockedClass"}}},
+				"allowed":{"status":{"name":"allowed","connector":{"state":"FAILED"}},"info":{"config":{"connector.class":"AllowedClass"}}}
+			}`)
+		} else {
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(server.Close)
+	address, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configuration := config.DefaultConfiguration()
+	configuration.PollingBehavior.Interval = config.Duration(10 * time.Millisecond)
+	cluster := connectcluster.Configuration{
+		Host: address.Hostname(), Port: address.Port(),
+		TLS: connectcluster.TLSConfiguration{HTTPS: true, InsecureSkipVerify: true},
+	}
+	manager, err := NewClusterManager(t.Context(), config.NewManager(configuration), map[string]connectcluster.Configuration{"production": cluster})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	timeout := time.After(5 * time.Second)
+	nextRequest := func() string {
+		select {
+		case request := <-requests:
+			return request
+		case <-timeout:
+			t.Fatal("timed out waiting for a poll or restart")
+			return ""
+		}
+	}
+	const expanded = "GET /connectors?expand=status&expand=info"
+	const statusOnly = "GET /connectors?expand=status"
+	const taskRestart = "POST /connectors/blocked/tasks/0/restart"
+	waitForPoll := func(want, previous string) {
+		for got := nextRequest(); got != want; got = nextRequest() {
+			if got != previous {
+				t.Fatalf("request = %q, want %q or %q", got, want, previous)
+			}
+		}
+	}
+	if got := nextRequest(); got != statusOnly {
+		t.Fatalf("first request = %q, want %q", got, statusOnly)
+	}
+	initialRestarts := []string{nextRequest(), nextRequest()}
+	slices.Sort(initialRestarts)
+	if want := []string{"POST /connectors/allowed/restart?includeTasks=true&onlyFailed=true", taskRestart}; !slices.Equal(initialRestarts, want) {
+		t.Fatalf("initial restarts = %q, want %q", initialRestarts, want)
+	}
+	worker := testWorker(manager, "production")
+	if err := manager.PatchClusterConfig("production", connectcluster.ConfigurationPatch{
+		Exclusions: connectcluster.ExclusionsConfiguration{Classes: []string{"BlockedClass"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForPoll(expanded, statusOnly)
+	if got := nextRequest(); got != expanded {
+		t.Fatalf("unexpected request while the task was excluded: %s", got)
+	}
+	if err := manager.PatchClusterConfig("production", connectcluster.ConfigurationPatch{
+		Exclusions: connectcluster.ExclusionsConfiguration{Classes: []string{}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if testWorker(manager, "production") != worker {
+		t.Fatal("patch replaced the poller")
+	}
+	// A poll already in progress may still be using the previous exclusions.
+	waitForPoll(statusOnly, expanded)
+	for _, want := range []string{taskRestart, statusOnly} {
+		if got := nextRequest(); got != want {
+			t.Fatalf("request after patch = %q, want %q", got, want)
+		}
 	}
 }
 
@@ -127,18 +302,24 @@ func TestClusterManagerGetClustersReturnsIndependentCopy(t *testing.T) {
 	manager := newLifecycleTestManager(t)
 	original := connectcluster.DefaultConfiguration()
 	original.AuthConfig.Password = "secret"
+	original.Exclusions.Names = []string{"source"}
 	if _, err := manager.PutCluster("production", original); err != nil {
 		t.Fatal(err)
 	}
 	snapshot := manager.GetClusters()
 	changed := snapshot["production"]
 	changed.AuthConfig.Password = ""
+	changed.Exclusions.Names[0] = "other"
 	snapshot["production"] = changed
 	delete(snapshot, "production")
 	snapshot["other"] = changed
 	current := manager.GetClusters()
-	if len(current) != 1 || current["production"] != original {
+	if len(current) != 1 || !reflect.DeepEqual(current["production"], original) {
 		t.Fatal("changing a snapshot modified the manager")
+	}
+	original.Exclusions.Names[0] = "other"
+	if got := manager.GetClusters()["production"].Exclusions.Names[0]; got != "source" {
+		t.Fatalf("changing the input modified the manager: exclusion = %q", got)
 	}
 }
 
@@ -161,7 +342,7 @@ func TestClusterManagerStartStopAndUpdateStoppedCluster(t *testing.T) {
 		}
 		waitForWorker(t, worker.done)
 	}
-	if !worker.stopped || manager.GetClusters()["production"] != original || !manager.Ready() {
+	if !worker.stopped || !reflect.DeepEqual(manager.GetClusters()["production"], original) || !manager.Ready() {
 		t.Fatal("stop did not retain the definition and readiness")
 	}
 	if _, err := manager.PutCluster("production", original); err != nil || !worker.stopped {
@@ -172,7 +353,7 @@ func TestClusterManagerStartStopAndUpdateStoppedCluster(t *testing.T) {
 	if created, err := manager.PutCluster("production", replacement); err != nil || created {
 		t.Fatalf("replace stopped cluster = %t, %v", created, err)
 	}
-	if !testWorker(manager, "production").stopped || manager.GetClusters()["production"] != replacement {
+	if !testWorker(manager, "production").stopped || !reflect.DeepEqual(manager.GetClusters()["production"], replacement) {
 		t.Fatal("replacing a stopped cluster did not preserve its stopped state")
 	}
 	for range 2 {
@@ -180,7 +361,7 @@ func TestClusterManagerStartStopAndUpdateStoppedCluster(t *testing.T) {
 			t.Fatal(err)
 		}
 		current := testWorker(manager, "production")
-		if current == worker || current.stopped || current.configuration != replacement {
+		if current == worker || current.stopped || !reflect.DeepEqual(current.settings.snapshot(), replacement) {
 			t.Fatal("start did not create a poller with the latest definition")
 		}
 		select {
@@ -229,9 +410,9 @@ func installStoppingWorker(t *testing.T, manager *ClusterManager) (*clusterWorke
 	done := make(chan struct{})
 	var stopOnce, finishOnce sync.Once
 	worker := &clusterWorker{
-		configuration: connectcluster.DefaultConfiguration(),
-		cancel:        func() { stopOnce.Do(func() { close(stopRequested) }) },
-		done:          done,
+		settings: newClusterSettings(connectcluster.DefaultConfiguration()),
+		cancel:   func() { stopOnce.Do(func() { close(stopRequested) }) },
+		done:     done,
 	}
 	manager.clustersMutex.Lock()
 	manager.clusterWorkers["production"] = worker
@@ -279,7 +460,7 @@ func TestPutClusterWaitsForPreviousWorkerAndLeavesOtherClustersAlone(t *testing.
 	case <-time.After(5 * time.Second):
 		t.Fatal("PUT did not finish after the previous worker exited")
 	}
-	if testWorker(manager, "production") == previousWorker || manager.GetClusters()["production"] != replacement ||
+	if testWorker(manager, "production") == previousWorker || !reflect.DeepEqual(manager.GetClusters()["production"], replacement) ||
 		testWorker(manager, "staging") != otherWorker {
 		t.Fatal("replacement did not replace exactly the requested cluster")
 	}
@@ -324,7 +505,7 @@ func TestStopClusterWaitsForWorkerExit(t *testing.T) {
 		t.Fatal("stop returned before the worker exited")
 	default:
 	}
-	if manager.GetClusters()["production"] != worker.configuration || !manager.Ready() {
+	if !reflect.DeepEqual(manager.GetClusters()["production"], worker.settings.snapshot()) || !manager.Ready() {
 		t.Fatal("stop changed the definition or readiness while waiting")
 	}
 	finishWorker()

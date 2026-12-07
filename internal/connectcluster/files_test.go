@@ -3,9 +3,10 @@ package connectcluster
 import (
 	"bytes"
 	"log/slog"
-	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -79,8 +80,44 @@ func TestLoadFilesWithoutBaseUsesDefaultCluster(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]Configuration{"default": DefaultConfiguration()}
-	if !maps.Equal(got, want) {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("clusters = %#v, want %#v", got, want)
+	}
+}
+
+func TestLoadFilesDryRunPerCluster(t *testing.T) {
+	base := writeConfigFile(t, "production: {host: connect1, dryRun: true}\nstaging: {host: connect2}")
+	clusters, err := LoadFiles(base, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !clusters["production"].DryRun || clusters["staging"].DryRun {
+		t.Fatalf("unexpected dry-run settings: %+v", clusters)
+	}
+	overlay := writeConfigFile(t, "production: {dryRun: false}")
+	clusters, err = LoadFiles(base, overlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clusters["production"].DryRun {
+		t.Fatal("overlay did not disable dry-run mode")
+	}
+}
+
+func TestLoadFilesOverlaysExclusionsPerList(t *testing.T) {
+	base := writeConfigFile(t, "production: {tls: {https: true}, exclusions: {names: [orders], classes: [PostgresConnector]}}")
+	overlay := writeConfigFile(t, "production: {exclusions: {names: []}}")
+	clusters, err := LoadFiles(base, overlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ExclusionsConfiguration{Classes: []string{"PostgresConnector"}}
+	if got := clusters["production"].Exclusions; !slices.Equal(got.Names, want.Names) || !slices.Equal(got.Classes, want.Classes) {
+		t.Fatalf("exclusions = %+v, want %+v", got, want)
+	}
+	withoutHTTPS := writeConfigFile(t, "production: {tls: {https: false}}")
+	if _, err := LoadFiles(base, withoutHTTPS); err == nil || !strings.Contains(err.Error(), "exclusions.classes: requires tls.https") {
+		t.Fatalf("expected an HTTPS requirement after applying the overlay, got %v", err)
 	}
 }
 
@@ -119,7 +156,7 @@ func TestLoadFilesOverlayWithoutBase(t *testing.T) {
 		"default": defaultCluster,
 		"staging": DefaultConfiguration(),
 	}
-	if !maps.Equal(got, want) {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("clusters = %#v, want %#v", got, want)
 	}
 }
@@ -153,7 +190,7 @@ production:
 		},
 		"development": DefaultConfiguration(),
 	}
-	if !maps.Equal(got, want) {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatal("cluster overlay lost endpoint settings, credentials, or per-cluster defaults")
 	}
 	if _, err := LoadFiles(base, ""); err == nil || !strings.Contains(err.Error(), `cluster "production": authConfig.password:`) {
@@ -172,7 +209,7 @@ func TestLoadFilesAllowsAuthenticatedHTTPWithSecretOverlay(t *testing.T) {
 		Host: "connect.production.svc", Port: "8083",
 		AuthConfig: AuthConfiguration{Enabled: true, Username: "connect-user", Password: "connect-password"},
 	}
-	if len(clusters) != 1 || clusters["production"] != want {
+	if len(clusters) != 1 || !reflect.DeepEqual(clusters["production"], want) {
 		t.Fatal("HTTP cluster did not retain merged authentication and endpoint defaults")
 	}
 }
@@ -186,7 +223,7 @@ func TestLoadFilesClusterMembershipAndEmptyMappings(t *testing.T) {
 	production := want["production"]
 	production.Host = "connect.production"
 	want["production"] = production
-	if !maps.Equal(got, want) {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatal("loader added an implicit cluster or lost existing values")
 	}
 	empty, err := LoadFiles(writeConfigFile(t, "{}"), "")
@@ -202,7 +239,7 @@ func TestLoadFilesOverlayCanExplicitlyClearValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got["production"] != DefaultConfiguration() {
+	if !reflect.DeepEqual(got["production"], DefaultConfiguration()) {
 		t.Fatal("explicit false and empty strings did not clear existing values")
 	}
 }

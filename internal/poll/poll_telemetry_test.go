@@ -1,12 +1,14 @@
 package poll
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/Entropic-Works/kafka-connect-healer/internal/config"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/connectcluster"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/logging"
+	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/backoff"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/telemetry"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -24,9 +27,9 @@ import (
 
 func TestPollingTelemetry(t *testing.T) {
 	for _, test := range []struct {
-		name, state, requestOutcome, cycleOutcome, cancelMethod string
-		statusCode, restartCode, cycles                         int
-		disabled, timeout, backoffDisabled, tasksDisabled       bool
+		name, state, requestOutcome, cycleOutcome, cancelMethod   string
+		statusCode, restartCode, cycles                           int
+		disabled, timeout, backoffDisabled, tasksDisabled, dryRun bool
 	}{
 		{name: "healthy", state: "RUNNING", cycleOutcome: "success"},
 		{name: "accepted task", state: "task_failed", restartCode: 204, requestOutcome: "accepted", cycleOutcome: "success"},
@@ -41,6 +44,9 @@ func TestPollingTelemetry(t *testing.T) {
 		{name: "backoff skips requests", state: "FAILED", restartCode: 204, cycles: 2, requestOutcome: "accepted", cycleOutcome: "success"},
 		{name: "disabled backoff", state: "FAILED", restartCode: 204, requestOutcome: "accepted", cycleOutcome: "success", backoffDisabled: true},
 		{name: "disabled task policy", state: "task_failed", cycleOutcome: "success", tasksDisabled: true},
+		{name: "dry-run connector decision", state: "FAILED", cycleOutcome: "success", dryRun: true, cycles: 2},
+		{name: "dry-run task decision", state: "task_failed", cycleOutcome: "success", dryRun: true},
+		{name: "dry-run disabled task policy", state: "task_failed", cycleOutcome: "success", dryRun: true, tasksDisabled: true},
 		{name: "disabled", state: "FAILED", restartCode: 204, disabled: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -62,8 +68,9 @@ func TestPollingTelemetry(t *testing.T) {
 				cycles = 1
 			}
 			completed := 0
+			var logs bytes.Buffer
 			slog.SetDefault(slog.New(&cycleLogHandler{
-				Handler: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}),
+				Handler: slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}),
 				after: func(record slog.Record) {
 					if record.Message == "poll cycle completed" || record.Message == "poll cycle failed while retrieving connector statuses" {
 						completed++
@@ -80,6 +87,11 @@ func TestPollingTelemetry(t *testing.T) {
 					return
 				}
 				if request.Method == http.MethodPost {
+					if test.dryRun {
+						t.Error("dry run sent a restart request")
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
 					w.WriteHeader(test.restartCode)
 					return
 				}
@@ -115,10 +127,22 @@ func TestPollingTelemetry(t *testing.T) {
 			if test.timeout {
 				configuration.CommunicationConfig.RequestTimeout = config.Duration(10 * time.Millisecond)
 			}
-			poller := NewConnectClusterPoller("production", connectcluster.Configuration{Host: address.Hostname(), Port: address.Port()})
+			poller := NewConnectClusterPoller("production", connectcluster.Configuration{Host: address.Hostname(), Port: address.Port(), DryRun: test.dryRun})
 			poller.Poll(ctx, config.NewManager(configuration))
 			if ctx.Err() == context.DeadlineExceeded {
 				t.Fatal("polling did not finish the expected cycles")
+			}
+			if test.dryRun {
+				wantDecision := "dry_run=true action=restart_connector connector=orders decision=restart reason=failed"
+				if test.state == "task_failed" {
+					wantDecision = "dry_run=true action=restart_task connector=orders task_id=7 decision=restart reason=failed"
+				}
+				if test.tasksDisabled {
+					wantDecision = "dry_run=true action=restart_task connector=orders task_id=7 decision=skip reason=task_restarts_disabled"
+				}
+				if strings.Count(logs.String(), wantDecision) != cycles {
+					t.Fatalf("expected %d dry-run decisions with %q, logs:\n%s", cycles, wantDecision, &logs)
+				}
 			}
 			data := collectPollingMetrics(t, reader)
 			if test.disabled {
@@ -143,14 +167,14 @@ func TestPollingTelemetry(t *testing.T) {
 					t.Fatalf("next attempt points = %v, want %d", points, wantPoints)
 				}
 				for _, point := range points {
-					var taskID *int
-					if value, isTask := point.Attributes.Value("task_id"); isTask {
-						id := int(value.AsInt64())
-						taskID = &id
+					target := backoff.ConnectorTarget("orders")
+					value, isTask := point.Attributes.Value("task_id")
+					if isTask {
+						target = backoff.TaskTarget("orders", int(value.AsInt64()))
 					}
 					var want float64
-					if !test.backoffDisabled && (!test.tasksDisabled || taskID == nil) {
-						if deadline := poller.backoffFilter.NextAttemptTime("orders", taskID); !deadline.IsZero() {
+					if !test.backoffDisabled && (!test.tasksDisabled || !isTask) {
+						if deadline := poller.backoffHistory.NextAttemptTime(target); !deadline.IsZero() {
 							want = float64(deadline.UnixMilli()) / 1000
 						}
 					}

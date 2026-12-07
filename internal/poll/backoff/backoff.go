@@ -1,60 +1,73 @@
 package backoff
 
 import (
-	"fmt"
 	"time"
 
 	"github.com/Entropic-Works/kafka-connect-healer/internal/config"
 )
 
-const TaskKeyFormat string = "ConnectorName-%s_TaskID-%d"
+// Target identifies either a connector restart or a restart of one of its tasks.
+type Target struct {
+	connector string
+	taskID    int
+	isTask    bool
+}
+
+func ConnectorTarget(name string) Target {
+	return Target{connector: name}
+}
+
+func TaskTarget(name string, taskID int) Target {
+	return Target{connector: name, taskID: taskID, isTask: true}
+}
 
 type Status struct {
 	LastAttemptTime time.Time
 	Attempts        int
 }
 
-type Filter struct {
-	BackoffConfig   config.BackoffConfiguration
-	BackoffStatuses map[string]Status
+// History stores restart attempts for one Connect cluster.
+type History struct {
+	Config   config.BackoffConfiguration
+	attempts map[Target]Status
 }
 
-func (backoffFilter *Filter) UpdateBackoffStatus(attemptTime time.Time, connectorName string, taskID *int) Status {
-	key := getKey(connectorName, taskID)
-	status := backoffFilter.BackoffStatuses[key]
+func (history *History) RecordAttempt(target Target, attemptTime time.Time) Status {
+	if history.attempts == nil {
+		history.attempts = make(map[Target]Status)
+	}
+	status := history.attempts[target]
 	status.LastAttemptTime = attemptTime
 	status.Attempts++
-	backoffFilter.BackoffStatuses[key] = status
+	history.attempts[target] = status
 	return status
 }
 
-func (backoffFilter *Filter) ResetBackoffStatus(connectorName string, taskID *int) {
-	key := getKey(connectorName, taskID)
-	delete(backoffFilter.BackoffStatuses, key)
+// RetainAttempts forgets all attempts outside the supplied set of targets.
+func (history *History) RetainAttempts(targets map[Target]struct{}) {
+	for target := range history.attempts {
+		if _, retain := targets[target]; !retain {
+			delete(history.attempts, target)
+		}
+	}
 }
 
-func (backoffFilter *Filter) IsInBackoffWindow(connectorName string, taskID *int) bool {
-	return time.Now().Before(backoffFilter.NextAttemptTime(connectorName, taskID))
+func (history *History) IsInBackoffWindow(target Target) bool {
+	return time.Now().Before(history.NextAttemptTime(target))
 }
 
-func (backoffFilter *Filter) NextAttemptTime(connectorName string, taskID *int) time.Time {
-	backoffStatus := backoffFilter.getBackoffStatus(connectorName, taskID)
+func (history *History) NextAttemptTime(target Target) time.Time {
+	backoffStatus := history.attempts[target]
 	if backoffStatus.LastAttemptTime.IsZero() {
 		return time.Time{}
 	}
 	return determineNextActionTime(
 		backoffStatus.LastAttemptTime,
-		backoffFilter.BackoffConfig.BaseDelay.Duration(),
-		backoffFilter.BackoffConfig.MaxDelay.Duration(),
+		history.Config.BaseDelay.Duration(),
+		history.Config.MaxDelay.Duration(),
 		backoffStatus.Attempts,
-		backoffFilter.BackoffConfig.Exponential,
+		history.Config.Exponential,
 	)
-}
-
-func (backoffFilter *Filter) getBackoffStatus(
-	connectorName string, taskID *int,
-) Status {
-	return backoffFilter.BackoffStatuses[getKey(connectorName, taskID)]
 }
 
 func determineNextActionTime(
@@ -81,12 +94,4 @@ func determineNextActionTime(
 	}
 
 	return lastAttemptTime.Add(delay)
-}
-
-func getKey(connectorName string, taskID *int) string {
-	if taskID == nil {
-		return connectorName
-	} else {
-		return fmt.Sprintf(TaskKeyFormat, connectorName, *taskID)
-	}
 }

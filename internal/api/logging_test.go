@@ -47,7 +47,7 @@ func TestManagersLogOnlyTheirOwnConfiguration(t *testing.T) {
 	summaries := func() []map[string]any {
 		t.Helper()
 		var summaries []map[string]any
-		for _, line := range strings.Split(strings.TrimSpace(output.String()), "\n") {
+		for line := range strings.SplitSeq(strings.TrimSpace(output.String()), "\n") {
 			var event map[string]any
 			if err := json.Unmarshal([]byte(line), &event); err != nil {
 				t.Fatal(err)
