@@ -2,9 +2,7 @@ package poll
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
-	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -13,6 +11,7 @@ import (
 	"github.com/Entropic-Works/kafka-connect-healer/internal/connectcluster"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/actions"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/backoff"
+	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/exclusions"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/requests"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/status"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/telemetry"
@@ -21,24 +20,21 @@ import (
 // ConnectClusterPoller owns the client and backoff state for one cluster.
 // Its mutable state is used only by its polling goroutine.
 type ConnectClusterPoller struct {
-	name                 string
-	connectClient        requests.ConnectAPI
-	backoffFilter        backoff.Filter
-	clusterConfiguration connectcluster.Configuration
+	name           string
+	settings       *clusterSettings
+	connectClient  requests.ConnectAPI
+	backoffHistory backoff.History
 }
 
 func NewConnectClusterPoller(name string, configuration connectcluster.Configuration) *ConnectClusterPoller {
-	return &ConnectClusterPoller{name: name, clusterConfiguration: configuration}
+	return &ConnectClusterPoller{name: name, settings: newClusterSettings(configuration)}
 }
 
 func (poller *ConnectClusterPoller) Poll(ctx context.Context, configurationManager *config.Manager) {
 	configuration, configurationUpdateChannel := configurationManager.ConfigurationSnapshot()
-	poller.connectClient = requests.NewConnectAPI(poller.clusterConfiguration, configuration.CommunicationConfig.RequestTimeout.Duration())
+	poller.connectClient = requests.NewConnectAPI(poller.settings.snapshot(), configuration.CommunicationConfig.RequestTimeout.Duration())
 	defer poller.connectClient.HTTPClient.CloseIdleConnections()
-	poller.backoffFilter = backoff.Filter{
-		BackoffConfig:   configuration.PollingBehavior.Backoff,
-		BackoffStatuses: map[string]backoff.Status{},
-	}
+	poller.backoffHistory = backoff.History{Config: configuration.PollingBehavior.Backoff}
 	logger := slog.Default()
 	var metrics *telemetry.PollMetrics
 	if configuration.TelemetryConfig.Enabled {
@@ -55,6 +51,7 @@ func (poller *ConnectClusterPoller) Poll(ctx context.Context, configurationManag
 	ticker := time.NewTicker(configuration.PollingBehavior.Interval.Duration())
 	defer ticker.Stop()
 	failedTargets := make(map[actions.RemediationAction]struct{})
+	var exclusionFilter exclusions.Filter
 
 	for {
 		select {
@@ -68,7 +65,7 @@ func (poller *ConnectClusterPoller) Poll(ctx context.Context, configurationManag
 				poller.connectClient.HTTPClient.Timeout = newConfiguration.CommunicationConfig.RequestTimeout.Duration()
 			}
 			if newConfiguration.PollingBehavior.Backoff != configuration.PollingBehavior.Backoff {
-				poller.backoffFilter.BackoffConfig = newConfiguration.PollingBehavior.Backoff
+				poller.backoffHistory.Config = newConfiguration.PollingBehavior.Backoff
 			}
 			if newConfiguration.PollingBehavior.Interval != configuration.PollingBehavior.Interval {
 				ticker.Reset(newConfiguration.PollingBehavior.Interval.Duration())
@@ -82,7 +79,10 @@ func (poller *ConnectClusterPoller) Poll(ctx context.Context, configurationManag
 
 		case <-ticker.C:
 			cycleStarted := time.Now()
-			connectorStatuses, err := status.FindConnectorStatuses(ctx, poller.connectClient)
+			cluster := poller.settings.snapshot()
+			logger := logger.With("dry_run", cluster.DryRun)
+			checkClass := len(cluster.Exclusions.Classes) > 0
+			connectorStatuses, err := status.FindConnectorStatuses(ctx, poller.connectClient, checkClass)
 			if err != nil {
 				if ctx.Err() != nil {
 					metrics.RecordCycle(ctx, cycleStarted, "canceled")
@@ -96,18 +96,21 @@ func (poller *ConnectClusterPoller) Poll(ctx context.Context, configurationManag
 			cycleOutcome := "success"
 			logger.Debug("connector statuses retrieved", "count", len(connectorStatuses))
 			failedTargets = logRecoveries(failedTargets, connectorStatuses, logger)
-			pruneBackoffsForMissingStatuses(&poller.backoffFilter, connectorStatuses)
-			resetBackoffsForHealthyStatuses(&poller.backoffFilter, connectorStatuses)
-			connectorRemediationActions := actions.GenerateActionsFromStatuses(connectorStatuses, configuration.PollingBehavior.RestartFailedTasks, logger)
+			excluded := exclusionFilter.FindExcluded(cluster.Exclusions, connectorStatuses, logger)
+			connectorRemediationActions := poller.planRestarts(connectorStatuses, excluded, checkClass, configuration.PollingBehavior.RestartFailedTasks, logger)
 			logger.Debug("remediation actions determined", "action_count", len(connectorRemediationActions))
-			if poller.backoffFilter.BackoffConfig.Enabled {
-				connectorRemediationActions = FilterByBackoffs(poller.backoffFilter, connectorRemediationActions, logger)
+			if poller.backoffHistory.Config.Enabled {
+				connectorRemediationActions = filterByBackoff(&poller.backoffHistory, connectorRemediationActions, logger)
 			}
 			restartAttempts := 0
 			for _, remediationAction := range connectorRemediationActions {
 				if ctx.Err() != nil {
 					metrics.RecordCycle(ctx, cycleStarted, "canceled")
 					return
+				}
+				if cluster.DryRun {
+					remediationAction.Logger(logger).Debug("dry run would restart", "decision", "restart", "reason", "failed")
+					continue
 				}
 				actionStarted := time.Now()
 				result, err := actions.TakeAction(ctx, remediationAction, poller.connectClient, logger)
@@ -124,16 +127,12 @@ func (poller *ConnectClusterPoller) Poll(ctx context.Context, configurationManag
 				if result.RequestAttempted {
 					metrics.RecordRestart(ctx, remediationAction, requestOutcome)
 					restartAttempts++
-					var backoffStatus backoff.Status
-					switch remediationAction.Kind {
-					case actions.RestartConnector:
-						backoffStatus = poller.backoffFilter.UpdateBackoffStatus(result.AttemptedAt, remediationAction.ConnectorName, nil)
-					case actions.RestartTask:
-						backoffStatus = poller.backoffFilter.UpdateBackoffStatus(result.AttemptedAt, remediationAction.ConnectorName, &remediationAction.TaskID)
-					default:
+					if target, ok := backoffTarget(remediationAction); ok {
+						attempt := poller.backoffHistory.RecordAttempt(target, result.AttemptedAt)
+						outcomeLogger = outcomeLogger.With("attempt_count", attempt.Attempts, "attempted_at", result.AttemptedAt)
+					} else {
 						remediationAction.Logger(logger).Error("unsupported remediation action")
 					}
-					outcomeLogger = outcomeLogger.With("attempt_count", backoffStatus.Attempts, "attempted_at", result.AttemptedAt)
 				}
 				switch {
 				case ctx.Err() != nil && err != nil:
@@ -148,27 +147,27 @@ func (poller *ConnectClusterPoller) Poll(ctx context.Context, configurationManag
 					outcomeLogger.Info("connector restart request accepted")
 				}
 			}
-			recordNextAttemptTimes(ctx, metrics, &poller.backoffFilter, connectorStatuses, configuration.PollingBehavior.RestartFailedTasks)
+			recordNextAttemptTimes(ctx, metrics, &poller.backoffHistory, connectorStatuses, configuration.PollingBehavior.RestartFailedTasks)
 			metrics.RecordCycle(ctx, cycleStarted, cycleOutcome)
 			logger.Debug("poll cycle completed", "outcome", cycleOutcome, "connector_count", len(connectorStatuses), "restart_attempts", restartAttempts, "duration", time.Since(cycleStarted))
 		}
 	}
 }
 
-func recordNextAttemptTimes(ctx context.Context, metrics *telemetry.PollMetrics, filter *backoff.Filter, statuses map[string]status.ConnectorStatus, restartFailedTasks bool) {
+func recordNextAttemptTimes(ctx context.Context, metrics *telemetry.PollMetrics, history *backoff.History, statuses map[string]status.ConnectorStatus, restartFailedTasks bool) {
 	if metrics == nil {
 		return
 	}
 	for _, connector := range statuses {
 		nextAttempt := time.Time{}
-		if filter.BackoffConfig.Enabled {
-			nextAttempt = filter.NextAttemptTime(connector.Name, nil)
+		if history.Config.Enabled {
+			nextAttempt = history.NextAttemptTime(backoff.ConnectorTarget(connector.Name))
 		}
 		metrics.RecordNextAttemptTime(ctx, actions.RemediationAction{ConnectorName: connector.Name, Kind: actions.RestartConnector}, nextAttempt)
 		for _, task := range connector.Tasks {
 			nextAttempt := time.Time{}
-			if filter.BackoffConfig.Enabled && restartFailedTasks {
-				nextAttempt = filter.NextAttemptTime(connector.Name, &task.ID)
+			if history.Config.Enabled && restartFailedTasks {
+				nextAttempt = history.NextAttemptTime(backoff.TaskTarget(connector.Name, task.ID))
 			}
 			metrics.RecordNextAttemptTime(ctx, actions.RemediationAction{ConnectorName: connector.Name, Kind: actions.RestartTask, TaskID: task.ID}, nextAttempt)
 		}
@@ -214,57 +213,72 @@ func logPollingSettings(logger *slog.Logger, message string, configuration confi
 	)
 }
 
-// Call only after successfully retrieving a complete status snapshot.
-func pruneBackoffsForMissingStatuses(backoffFilter *backoff.Filter, connectorStatuses map[string]status.ConnectorStatus) {
-	if len(backoffFilter.BackoffStatuses) == 0 {
-		return
-	}
-	missingStatuses := maps.Clone(backoffFilter.BackoffStatuses)
-	for _, connectorStatus := range connectorStatuses {
-		delete(missingStatuses, connectorStatus.Name)
-		for _, taskStatus := range connectorStatus.Tasks {
-			delete(missingStatuses, fmt.Sprintf(backoff.TaskKeyFormat, connectorStatus.Name, taskStatus.ID))
+// planRestarts uses a complete status snapshot to decide which attempts to keep
+// and which connectors can produce restart actions.
+func (poller *ConnectClusterPoller) planRestarts(
+	statuses map[string]status.ConnectorStatus,
+	excluded map[string]exclusions.Match,
+	checkClass, restartTasks bool,
+	logger *slog.Logger,
+) []actions.RemediationAction {
+	retained := make(map[backoff.Target]struct{})
+	var candidates []actions.RemediationAction
+	for name, connector := range statuses {
+		match, matched := excluded[name]
+		if !matched {
+			if !strings.EqualFold(connector.Connector.State, "RUNNING") {
+				retained[backoff.ConnectorTarget(name)] = struct{}{}
+			}
+			for _, task := range connector.Tasks {
+				if !strings.EqualFold(task.State, "RUNNING") {
+					retained[backoff.TaskTarget(name, task.ID)] = struct{}{}
+				}
+			}
+		}
+		for _, action := range actions.DetermineActionsForConnector(connector, restartTasks, logger) {
+			switch {
+			case matched:
+				action.Logger(logger).Debug("connector excluded from automatic restarts", "matched_by", match.Field, "exclusion_value", match.Value,
+					"decision", "skip", "reason", "excluded")
+			case checkClass && strings.TrimSpace(connector.ConnectorClass) == "":
+				action.Logger(logger).Debug("automatic restarts skipped because connector class is unavailable", "decision", "skip", "reason", "class_unavailable")
+			default:
+				candidates = append(candidates, action)
+			}
 		}
 	}
-	for key := range missingStatuses {
-		delete(backoffFilter.BackoffStatuses, key)
+	poller.backoffHistory.RetainAttempts(retained)
+	return candidates
+}
+
+func backoffTarget(action actions.RemediationAction) (backoff.Target, bool) {
+	switch action.Kind {
+	case actions.RestartConnector:
+		return backoff.ConnectorTarget(action.ConnectorName), true
+	case actions.RestartTask:
+		return backoff.TaskTarget(action.ConnectorName, action.TaskID), true
+	default:
+		return backoff.Target{}, false
 	}
 }
 
-func resetBackoffsForHealthyStatuses(backoffFilter *backoff.Filter, connectorStatuses map[string]status.ConnectorStatus) {
-	for _, connectorStatus := range connectorStatuses {
-		if strings.EqualFold(connectorStatus.Connector.State, "RUNNING") {
-			backoffFilter.ResetBackoffStatus(connectorStatus.Name, nil)
-		}
-
-		for _, taskStatus := range connectorStatus.Tasks {
-			if strings.EqualFold(taskStatus.State, "RUNNING") {
-				backoffFilter.ResetBackoffStatus(connectorStatus.Name, &taskStatus.ID)
-			}
-		}
-	}
-}
-
-func FilterByBackoffs(backoffFilter backoff.Filter, originalActions []actions.RemediationAction, logger *slog.Logger) []actions.RemediationAction {
-	var filteredActions []actions.RemediationAction
-	for _, action := range originalActions {
-		switch action.Kind {
-		case actions.RestartConnector:
-			if !backoffFilter.IsInBackoffWindow(action.ConnectorName, nil) {
-				filteredActions = append(filteredActions, action)
-			} else {
-				action.Logger(logger).Debug("connector restart skipped because it is in the backoff window")
-			}
-
-		case actions.RestartTask:
-			if !backoffFilter.IsInBackoffWindow(action.ConnectorName, &action.TaskID) {
-				filteredActions = append(filteredActions, action)
-			} else {
-				action.Logger(logger).Debug("task restart skipped because it is in the backoff window")
-			}
-		default:
+func filterByBackoff(history *backoff.History, candidates []actions.RemediationAction, logger *slog.Logger) []actions.RemediationAction {
+	var eligible []actions.RemediationAction
+	for _, action := range candidates {
+		target, ok := backoffTarget(action)
+		if !ok {
 			action.Logger(logger).Error("cannot filter unsupported remediation action")
+			continue
 		}
+		if !history.IsInBackoffWindow(target) {
+			eligible = append(eligible, action)
+			continue
+		}
+		message := "connector restart skipped because it is in the backoff window"
+		if action.Kind == actions.RestartTask {
+			message = "task restart skipped because it is in the backoff window"
+		}
+		action.Logger(logger).Debug(message, "decision", "skip", "reason", "backoff")
 	}
-	return filteredActions
+	return eligible
 }

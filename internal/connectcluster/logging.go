@@ -5,7 +5,7 @@ import (
 	"net"
 )
 
-// LogValue describes the endpoint and its security policy without credentials.
+// LogValue describes the cluster settings without credentials.
 func (configuration Configuration) LogValue() slog.Value {
 	scheme, verification := "http", "not applicable (HTTP)"
 	if configuration.TLS.HTTPS {
@@ -18,5 +18,7 @@ func (configuration Configuration) LogValue() slog.Value {
 		slog.String("Endpoint", scheme+"://"+net.JoinHostPort(configuration.Host, configuration.Port)),
 		slog.Bool("Authentication", configuration.AuthConfig.Enabled),
 		slog.String("TLS verification", verification),
+		slog.Bool("Dry run", configuration.DryRun),
+		slog.Group("Exclusions", slog.Any("Names", configuration.Exclusions.Names), slog.Any("Classes", configuration.Exclusions.Classes)),
 	)
 }

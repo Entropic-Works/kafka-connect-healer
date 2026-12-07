@@ -27,6 +27,7 @@ func NewServer(components Components) *http.Server {
 	mux.HandleFunc("PATCH /config", configHandler.PatchConfig)
 	mux.HandleFunc("GET /clusters", clustersHandler.GetClusters)
 	mux.HandleFunc("PUT /clusters/{name}", clustersHandler.PutCluster)
+	mux.HandleFunc("PATCH /clusters/{name}/config", clustersHandler.PatchClusterConfig)
 	mux.HandleFunc("PUT /clusters/{name}/start", clustersHandler.StartCluster)
 	mux.HandleFunc("PUT /clusters/{name}/stop", clustersHandler.StopCluster)
 	mux.HandleFunc("DELETE /clusters/{name}", clustersHandler.DeleteCluster)

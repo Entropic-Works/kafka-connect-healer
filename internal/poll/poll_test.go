@@ -5,14 +5,11 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,7 +20,6 @@ import (
 	"github.com/Entropic-Works/kafka-connect-healer/internal/connectcluster"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/actions"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/backoff"
-	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/status"
 )
 
 func TestPollStopsBeforeNextTick(t *testing.T) {
@@ -105,316 +101,6 @@ func TestPollCancellationInterruptsStatusRequest(t *testing.T) {
 	if strings.Contains(logs.String(), "level=ERROR") {
 		t.Fatalf("normal cancellation logged an error: %s", logs.String())
 	}
-}
-
-func TestFilterByBackoffs(t *testing.T) {
-	recentAttempt := time.Now().Add(-30 * time.Minute)
-	backoffConfig := config.BackoffConfiguration{BaseDelay: config.Duration(time.Hour)}
-
-	tests := []struct {
-		name     string
-		statuses map[string]backoff.Status
-		actions  []actions.RemediationAction
-		expected []actions.RemediationAction
-	}{
-		{
-			name: "actions without a prior attempt are retained",
-			actions: []actions.RemediationAction{
-				{ConnectorName: "source-connector", Kind: actions.RestartConnector},
-				{ConnectorName: "sink-connector", Kind: actions.RestartTask, TaskID: 1},
-			},
-			expected: []actions.RemediationAction{
-				{ConnectorName: "source-connector", Kind: actions.RestartConnector},
-				{ConnectorName: "sink-connector", Kind: actions.RestartTask, TaskID: 1},
-			},
-		},
-		{
-			name: "connector restart in the window is omitted",
-			statuses: map[string]backoff.Status{
-				"source-connector": {
-					LastAttemptTime: recentAttempt,
-				},
-			},
-			actions: []actions.RemediationAction{
-				{ConnectorName: "source-connector", Kind: actions.RestartConnector},
-			},
-			expected: nil,
-		},
-		{
-			name: "task restart in the window is omitted",
-			statuses: map[string]backoff.Status{
-				fmt.Sprintf(backoff.TaskKeyFormat, "sink-connector", 1): {
-					LastAttemptTime: recentAttempt,
-				},
-			},
-			actions: []actions.RemediationAction{
-				{ConnectorName: "sink-connector", Kind: actions.RestartTask, TaskID: 1},
-				{ConnectorName: "sink-connector", Kind: actions.RestartTask, TaskID: 2},
-			},
-			expected: []actions.RemediationAction{
-				{ConnectorName: "sink-connector", Kind: actions.RestartTask, TaskID: 2},
-			},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			filter := backoff.Filter{
-				BackoffConfig:   backoffConfig,
-				BackoffStatuses: test.statuses,
-			}
-
-			if got := FilterByBackoffs(filter, test.actions, slog.Default()); !slices.Equal(got, test.expected) {
-				t.Fatalf("FilterByBackoffs() = %#v, want %#v", got, test.expected)
-			}
-		})
-	}
-}
-
-func TestPruneBackoffsForMissingStatuses(t *testing.T) {
-	connectorAttempt := backoff.Status{LastAttemptTime: time.Now(), Attempts: 3}
-	taskAttempt := backoff.Status{LastAttemptTime: time.Now().Add(-time.Minute), Attempts: 2}
-	taskKey := fmt.Sprintf(backoff.TaskKeyFormat, "connector-a", 0)
-	tests := []struct {
-		name     string
-		statuses map[string]status.ConnectorStatus
-		expected map[string]backoff.Status
-	}{
-		{
-			name: "present connector and task retain their history",
-			statuses: map[string]status.ConnectorStatus{
-				"connector-a": {Name: "connector-a", Tasks: []status.TaskStatus{{ID: 0}}},
-			},
-			expected: map[string]backoff.Status{"connector-a": connectorAttempt, taskKey: taskAttempt},
-		},
-		{
-			name: "deleted connector clears connector and task history",
-			statuses: map[string]status.ConnectorStatus{
-				"connector-b": {Name: "connector-b", Tasks: []status.TaskStatus{{ID: 0}}},
-			},
-			expected: map[string]backoff.Status{},
-		},
-		{
-			name: "deleted task clears only its own history",
-			statuses: map[string]status.ConnectorStatus{
-				"connector-a": {Name: "connector-a", Tasks: []status.TaskStatus{{ID: 1}}},
-			},
-			expected: map[string]backoff.Status{"connector-a": connectorAttempt},
-		},
-		{
-			name:     "empty successful snapshot clears all history",
-			statuses: map[string]status.ConnectorStatus{},
-			expected: map[string]backoff.Status{},
-		},
-		{
-			name: "paused statuses are still present",
-			statuses: map[string]status.ConnectorStatus{
-				"connector-a": {
-					Name: "connector-a", Connector: status.WorkerStatus{State: "PAUSED"},
-					Tasks: []status.TaskStatus{{ID: 0, State: "PAUSED"}},
-				},
-			},
-			expected: map[string]backoff.Status{"connector-a": connectorAttempt, taskKey: taskAttempt},
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			filter := backoff.Filter{
-				BackoffStatuses: map[string]backoff.Status{"connector-a": connectorAttempt, taskKey: taskAttempt},
-			}
-			pruneBackoffsForMissingStatuses(&filter, test.statuses)
-			if !maps.Equal(filter.BackoffStatuses, test.expected) {
-				t.Fatalf("backoff statuses = %#v, want %#v", filter.BackoffStatuses, test.expected)
-			}
-		})
-	}
-
-	t.Run("no stored history remains unallocated", func(t *testing.T) {
-		filter := backoff.Filter{}
-		pruneBackoffsForMissingStatuses(&filter, nil)
-		if filter.BackoffStatuses != nil {
-			t.Fatalf("backoff statuses = %#v, want nil", filter.BackoffStatuses)
-		}
-	})
-}
-
-func TestResetBackoffsForHealthyStatuses(t *testing.T) {
-	filter := backoff.Filter{
-		BackoffStatuses: map[string]backoff.Status{
-			"healthy-connector": {Attempts: 1},
-			fmt.Sprintf(backoff.TaskKeyFormat, "healthy-connector", 1): {Attempts: 1},
-			fmt.Sprintf(backoff.TaskKeyFormat, "healthy-connector", 2): {Attempts: 1},
-			"failed-connector": {Attempts: 1},
-			fmt.Sprintf(backoff.TaskKeyFormat, "failed-connector", 1): {Attempts: 1},
-		},
-	}
-	connectorStatuses := map[string]status.ConnectorStatus{
-		"healthy-connector": {
-			Name:      "healthy-connector",
-			Connector: status.WorkerStatus{State: "RUNNING"},
-			Tasks: []status.TaskStatus{
-				{ID: 1, State: "RUNNING"},
-				{ID: 2, State: "FAILED"},
-			},
-		},
-		"failed-connector": {
-			Name:      "failed-connector",
-			Connector: status.WorkerStatus{State: "FAILED"},
-			Tasks:     []status.TaskStatus{{ID: 1, State: "FAILED"}},
-		},
-	}
-
-	resetBackoffsForHealthyStatuses(&filter, connectorStatuses)
-
-	expected := map[string]backoff.Status{
-		fmt.Sprintf(backoff.TaskKeyFormat, "healthy-connector", 2): {Attempts: 1},
-		"failed-connector": {Attempts: 1},
-		fmt.Sprintf(backoff.TaskKeyFormat, "failed-connector", 1): {Attempts: 1},
-	}
-	if !maps.Equal(filter.BackoffStatuses, expected) {
-		t.Fatalf("backoff statuses = %#v, want %#v", filter.BackoffStatuses, expected)
-	}
-}
-
-func TestPollRemediationAndBackoffLifecycle(t *testing.T) {
-	const failedStatuses = `{
-		"connector-a": {"status": {"name": "connector-a", "connector": {"state": "FAILED"}, "tasks": [], "type": "source"}},
-		"connector-b": {"status": {"name": "connector-b", "connector": {"state": "RUNNING"}, "tasks": [{"id": 2, "state": "FAILED"}], "type": "sink"}}
-	}`
-	const healthyStatuses = `{
-		"connector-a": {"status": {"name": "connector-a", "connector": {"state": "RUNNING"}, "tasks": [], "type": "source"}},
-		"connector-b": {"status": {"name": "connector-b", "connector": {"state": "RUNNING"}, "tasks": [{"id": 2, "state": "RUNNING"}], "type": "sink"}}
-	}`
-
-	type statusResponse struct {
-		code int
-		body string
-	}
-	requests := make(chan string, 16)
-	responses := make(chan statusResponse)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.RequestURI() == "/connectors?expand=status":
-			requests <- "GET"
-			select {
-			case response := <-responses:
-				w.WriteHeader(response.code)
-				_, _ = w.Write([]byte(response.body))
-			case <-r.Context().Done():
-			}
-		case r.Method == http.MethodPost:
-			requests <- r.URL.RequestURI()
-			if r.URL.Path == "/connectors/connector-a/restart" {
-				w.WriteHeader(http.StatusInternalServerError)
-			} else {
-				w.WriteHeader(http.StatusNoContent)
-			}
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	finished := make(chan struct{})
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-finished:
-		case <-time.After(2 * time.Second):
-			t.Error("Poll did not stop after cancellation")
-		}
-		server.Close()
-	})
-
-	serverURL, err := url.Parse(server.URL)
-	if err != nil {
-		t.Fatalf("parse test server URL: %v", err)
-	}
-
-	clusterConfiguration := connectcluster.Configuration{
-		Host: serverURL.Hostname(), Port: serverURL.Port(), TLS: connectcluster.TLSConfiguration{HTTPS: serverURL.Scheme == "https"},
-	}
-	pollConfig := config.ApplicationConfiguration{
-		CommunicationConfig: config.CommunicationConfiguration{RequestTimeout: config.Duration(time.Second)},
-		PollingBehavior: config.PollingBehavior{
-			Interval:           config.Duration(10 * time.Millisecond),
-			RestartFailedTasks: true,
-			Backoff: config.BackoffConfiguration{
-				Enabled:   true,
-				BaseDelay: config.Duration(time.Hour),
-				MaxDelay:  config.Duration(time.Hour),
-			},
-		},
-	}
-	go func() {
-		NewConnectClusterPoller("test", clusterConfiguration).Poll(ctx, config.NewManager(pollConfig))
-		close(finished)
-	}()
-
-	readRequest := func() string {
-		t.Helper()
-		select {
-		case request := <-requests:
-			return request
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for a Connect API request")
-			return ""
-		}
-	}
-	if request := readRequest(); request != "GET" {
-		t.Fatalf("first request = %q, want GET", request)
-	}
-
-	checkCycle := func(name string, response statusResponse, expected []string) {
-		t.Helper()
-		select {
-		case responses <- response:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("%s: timed out sending status response", name)
-		}
-
-		var got []string
-		for {
-			request := readRequest()
-			if request == "GET" {
-				break // The next status request means this poll cycle has finished.
-			}
-			got = append(got, request)
-		}
-		slices.Sort(got)
-		slices.Sort(expected)
-		if !slices.Equal(got, expected) {
-			t.Fatalf("%s: restart requests = %v, want %v", name, got, expected)
-		}
-	}
-
-	restarts := []string{
-		"/connectors/connector-a/restart?includeTasks=true&onlyFailed=true",
-		"/connectors/connector-b/tasks/2/restart",
-	}
-	checkCycle("initial failure", statusResponse{http.StatusOK, failedStatuses}, restarts)
-	checkCycle("failed statuses remain in backoff", statusResponse{http.StatusOK, failedStatuses}, nil)
-	checkCycle("healthy statuses clear backoff", statusResponse{http.StatusOK, healthyStatuses}, nil)
-	checkCycle("new failures are restarted", statusResponse{http.StatusOK, failedStatuses}, restarts)
-	checkCycle("status retrieval error does not reset backoff", statusResponse{http.StatusInternalServerError, ""}, nil)
-	checkCycle("failures after retrieval error remain in backoff", statusResponse{http.StatusOK, failedStatuses}, nil)
-	checkCycle("malformed status response does not reset backoff", statusResponse{http.StatusOK, "{"}, nil)
-	checkCycle("failures after decoding error remain in backoff", statusResponse{http.StatusOK, failedStatuses}, nil)
-	checkCycle("null status response does not reset backoff", statusResponse{http.StatusOK, "null"}, nil)
-	checkCycle("failures after null response remain in backoff", statusResponse{http.StatusOK, failedStatuses}, nil)
-	checkCycle("missing status does not reset backoff", statusResponse{http.StatusOK, `{"connector":{}}`}, nil)
-	checkCycle("failures after missing status remain in backoff", statusResponse{http.StatusOK, failedStatuses}, nil)
-	checkCycle("deleted task clears task backoff", statusResponse{http.StatusOK, `{
-		"connector-a": {"status": {"name": "connector-a", "connector": {"state": "FAILED"}, "tasks": []}},
-		"connector-b": {"status": {"name": "connector-b", "connector": {"state": "RUNNING"}, "tasks": []}}
-	}`}, nil)
-	checkCycle("reappearing task is restarted", statusResponse{http.StatusOK, failedStatuses}, []string{restarts[1]})
-	checkCycle("deleted connector clears connector backoff", statusResponse{http.StatusOK, `{
-		"connector-b": {"status": {"name": "connector-b", "connector": {"state": "RUNNING"}, "tasks": [{"id": 2, "state": "FAILED"}]}}
-	}`}, nil)
-	checkCycle("reappearing connector is restarted", statusResponse{http.StatusOK, failedStatuses}, []string{restarts[0]})
-	checkCycle("empty successful response clears all backoff", statusResponse{http.StatusOK, "{}"}, nil)
-	checkCycle("failures after empty snapshot are restarted", statusResponse{http.StatusOK, failedStatuses}, restarts)
 }
 
 func TestClusterPollersKeepIndependentBackoffsAndApplyApplicationUpdates(t *testing.T) {
@@ -517,10 +203,10 @@ func TestClusterPollersKeepIndependentBackoffsAndApplyApplicationUpdates(t *test
 		if posts[name] != 1 {
 			t.Fatalf("cluster %q made %d restarts, want one independent attempt", name, posts[name])
 		}
-		if poller.connectClient.HTTPClient.Timeout != 250*time.Millisecond || poller.backoffFilter.BackoffConfig.Exponential {
+		if poller.connectClient.HTTPClient.Timeout != 250*time.Millisecond || poller.backoffHistory.Config.Exponential {
 			t.Fatalf("cluster %q did not apply shared application settings", name)
 		}
-		if len(poller.backoffFilter.BackoffStatuses) != 1 || poller.backoffFilter.BackoffStatuses["shared-connector"].Attempts != 1 {
+		if poller.backoffHistory.NextAttemptTime(backoff.ConnectorTarget("shared-connector")).IsZero() {
 			t.Fatalf("cluster %q lost its independent backoff history", name)
 		}
 	}

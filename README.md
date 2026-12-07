@@ -197,8 +197,12 @@ production:
     insecureSkipVerify: false
   authConfig:
     enabled: true
+  exclusions:
+    names: [orders-cdc]
+    classes: [io.debezium.connector.postgresql.PostgresConnector]
 staging:
   host: connect.staging.svc
+  dryRun: true
 ```
 
 The map key identifies the cluster; there is no separate `name` field. When a cluster base file is supplied, only its entries and those added by its overlay are created. Each new cluster starts with endpoint defaults, so the staging entry above retains port `8083` and disables HTTPS and authentication.
@@ -230,6 +234,7 @@ The available settings and defaults are:
 | --- | --- |
 | `<cluster>.host` | `localhost` |
 | `<cluster>.port` | `"8083"` |
+| `<cluster>.dryRun` | `false` |
 | `<cluster>.tls.https` | `false` |
 | `<cluster>.tls.insecureSkipVerify` | `false` |
 | `<cluster>.authConfig.enabled` | `false` |
@@ -265,6 +270,20 @@ Use one replica and the `Recreate` strategy to avoid overlapping pollers issuing
 For Helm deployments, mount the same files and use pod-template checksum annotations for both chart-managed ConfigMaps and Secrets. Independently managed Secret changes also need an explicit pod restart or a deployment controller that triggers one. See [Helm's rollout guidance](https://helm.sh/docs/howto/charts_tips_and_tricks/#automatically-roll-deployments).
 
 Configuration is only read at startup. Updating a mounted file does not change the running application's configuration; restart the pod to apply it. Mounting files does not require the application to access the Kubernetes API. See [ConfigMaps](https://kubernetes.io/docs/concepts/configuration/configmap/) and [Secrets](https://kubernetes.io/docs/concepts/configuration/secret/).
+
+## Restart exclusions
+
+Set `exclusions.names` or `exclusions.classes` on a cluster to skip automatic restarts for matching connectors and their tasks. Either list can match. Both lists use exact, case-sensitive values. For classes, use the value configured as `connector.class` in Kafka Connect, including the alias if the connector is configured with one. A nonempty `exclusions.classes` list requires `tls.https: true` because the class lookup retrieves full connector configurations, which may contain credentials. Name exclusions work over HTTP and HTTPS.
+
+Healer continues polling excluded connectors and logging their status and recovery. It logs skipped restarts at DEBUG and warns when an exclusion first has no match in a successful poll or loses its last match. When class exclusions are configured, Healer requests class information with the status snapshot. If a connector's class is missing, Healer skips its automatic restarts until it can check the class again.
+
+A successful poll clears backoff for every connector that matches an exclusion and for all of its tasks. After the exclusion is removed, eligible failures can be retried on the next poll. Backoff for unrelated connectors is preserved.
+
+## Dry-run mode
+
+Set `dryRun: true` on a cluster to preview automatic restarts. Healer keeps polling, applies the same restart rules, and skips sending restart requests. Simulated restarts never count as attempts or increase backoff. Existing backoff still applies and is cleared on recovery, disappearance, or exclusion as usual.
+
+Set `loggingConfig.level: DEBUG` in the application configuration to see the decisions. Each decision includes `dry_run=true`, the cluster, the connector, the task ID for a task restart, and the reason it would restart or skip the target. A failed connector is evaluated as one restart that includes its failed tasks. See the [local and Kubernetes examples](examples/README.md#dry-run-mode).
 
 ## Restart backoff
 
@@ -332,6 +351,18 @@ curl -X PUT http://localhost:8080/clusters/production \
   -H 'Content-Type: application/json' \
   -d '{"host":"connect.production.svc","port":"8083","tls":{"https":false},"authConfig":{"enabled":false}}'
 ```
+
+`PATCH /clusters/{name}/config` updates a cluster's `dryRun` setting, `exclusions`, or both in one request. Omitted fields keep their current values. Each supplied `exclusions.names` or `exclusions.classes` array replaces that list, and `[]` clears it. Use cluster PUT for changes to the endpoint, TLS, or credentials.
+
+```sh
+curl -X PATCH http://localhost:8080/clusters/production/config \
+  -H 'Content-Type: application/json' \
+  -d '{"dryRun":true,"exclusions":{"names":["orders-cdc"]}}'
+```
+
+The endpoint uses the same content type, JSON validation, and body limits as cluster PUT. Healer validates the merged settings together before applying any changes. Success returns `204 No Content`, and an unknown cluster returns `404`. `GET /clusters` shows the effective settings.
+
+The next poll uses the updated settings. A cycle already in progress can finish using its previous settings. The patch keeps the existing poller and start/stop state. Send `{"dryRun":false}` to resume automatic restarts for eligible targets. Set these fields in the startup YAML to keep them across process restarts. See the [local and Kubernetes examples](examples/README.md#dry-run-mode).
 
 `PUT /clusters/{name}/stop` cancels that cluster's poller and waits for it to exit, retaining its definition in `GET /clusters`. `PUT /clusters/{name}/start` resumes polling with a new client and fresh backoff history. Both endpoints require no request body or `Content-Type` and return `204 No Content`, including when the cluster is already in the requested state. Starting an already running cluster leaves its poller and backoff history unchanged. Stopping a cluster does not affect readiness or other clusters and cannot undo restart requests already accepted by Kafka Connect.
 
@@ -465,10 +496,11 @@ error counts, and missing-data alerts can be used to monitor polling activity.
 
 `healer.restart.next_attempt_time` records the backoff deadline after each poll
 with a valid status snapshot. It is zero when no attempt history exists, after
-observed recovery, or when backoff is disabled; task values are also zero when
-task restarts are disabled. Calculate remaining seconds in your telemetry platform
-as `max(0, next_attempt_time - current Unix time)`. The timestamp indicates restart
-eligibility; actual requests also depend on polling and request execution.
+observed recovery, when an exclusion matches, or when backoff is disabled.
+Task values are also zero when task restarts are disabled. Calculate remaining
+seconds in your telemetry platform as `max(0, next_attempt_time - current Unix time)`.
+The timestamp indicates the earliest time backoff permits a restart. Actual
+requests also depend on polling and restart eligibility.
 
 Metrics export periodically and logs export in batches using bounded buffering.
 Startup does not check destination connectivity or credentials. With no endpoint

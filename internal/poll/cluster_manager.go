@@ -21,10 +21,10 @@ var (
 )
 
 type clusterWorker struct {
-	configuration connectcluster.Configuration
-	cancel        context.CancelFunc
-	done          chan struct{}
-	stopped       bool // Accessed only while holding lifecycleMutex.
+	settings *clusterSettings
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopped  bool // Accessed only while holding lifecycleMutex.
 }
 
 // ClusterManager owns cluster definitions and their polling goroutines.
@@ -63,7 +63,7 @@ func (manager *ClusterManager) GetClusters() map[string]connectcluster.Configura
 	defer manager.clustersMutex.RUnlock()
 	clusters := make(map[string]connectcluster.Configuration, len(manager.clusterWorkers))
 	for name, worker := range manager.clusterWorkers {
-		clusters[name] = worker.configuration
+		clusters[name] = cloneClusterConfiguration(worker.settings.snapshot())
 	}
 	return clusters
 }
@@ -91,7 +91,7 @@ func (manager *ClusterManager) PutCluster(name string, configuration connectclus
 	previous, exists := manager.clusterWorkers[name]
 	manager.clustersMutex.RUnlock()
 	if exists {
-		if previous.configuration == configuration {
+		if equalClusterConfigurations(previous.settings.snapshot(), configuration) {
 			return false, nil
 		}
 		previous.cancel()
@@ -102,7 +102,7 @@ func (manager *ClusterManager) PutCluster(name string, configuration connectclus
 	}
 	manager.clustersMutex.Lock()
 	if exists && previous.stopped {
-		previous.configuration = configuration
+		previous.settings = newClusterSettings(configuration)
 	} else {
 		manager.clusterWorkers[name] = manager.startCluster(name, configuration)
 	}
@@ -110,6 +110,29 @@ func (manager *ClusterManager) PutCluster(name string, configuration connectclus
 	connectcluster.WarnDuplicateEndpoints(manager.GetClusters())
 	manager.logClusters("Connect cluster configured", slog.String("connect_cluster", name), slog.Bool("created", !exists))
 	return !exists, nil
+}
+
+// PatchClusterConfig applies settings that can change without replacing the poller.
+func (manager *ClusterManager) PatchClusterConfig(name string, patch connectcluster.ConfigurationPatch) error {
+	manager.lifecycleMutex.Lock()
+	defer manager.lifecycleMutex.Unlock()
+	if manager.closed || manager.applicationContext.Err() != nil {
+		return ErrClusterManagerClosed
+	}
+	manager.clustersMutex.RLock()
+	worker, exists := manager.clusterWorkers[name]
+	manager.clustersMutex.RUnlock()
+	if !exists {
+		return ErrClusterNotFound
+	}
+	changed, err := worker.settings.applyPatch(patch)
+	if err != nil {
+		return err
+	}
+	if changed {
+		manager.logClusters("Connect cluster configuration updated", slog.String("connect_cluster", name))
+	}
+	return nil
 }
 
 // StartCluster starts polling a configured cluster. Already running clusters
@@ -141,7 +164,7 @@ func (manager *ClusterManager) setClusterPolling(name string, pollingEnabled boo
 	}
 	if pollingEnabled {
 		manager.clustersMutex.Lock()
-		manager.clusterWorkers[name] = manager.startCluster(name, worker.configuration)
+		manager.clusterWorkers[name] = manager.startCluster(name, worker.settings.snapshot())
 		manager.clustersMutex.Unlock()
 	} else {
 		worker.cancel()
@@ -202,8 +225,8 @@ func (manager *ClusterManager) startCluster(name string, configuration connectcl
 			"connect_cluster", name, "endpoint", "https://"+net.JoinHostPort(configuration.Host, configuration.Port))
 	}
 	ctx, cancel := context.WithCancel(manager.applicationContext)
-	worker := &clusterWorker{configuration: configuration, cancel: cancel, done: make(chan struct{})}
 	poller := NewConnectClusterPoller(name, configuration)
+	worker := &clusterWorker{settings: poller.settings, cancel: cancel, done: make(chan struct{})}
 	go func() {
 		defer close(worker.done)
 		defer cancel()

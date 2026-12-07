@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,25 +26,45 @@ func TestClusterRoutesOverHTTP(t *testing.T) {
 	t.Cleanup(client.CloseIdleConnections)
 	clusterPath := "/clusters/" + url.PathEscape("production/eu west")
 	for _, test := range []struct {
-		method   string
-		path     string
-		body     string
-		status   int
-		location string
+		method     string
+		path       string
+		body       string
+		status     int
+		location   string
+		exclusions *connectcluster.ExclusionsConfiguration
+		dryRun     bool
 	}{
 		{method: http.MethodGet, path: "/clusters", status: http.StatusOK},
-		{method: http.MethodPut, path: clusterPath, body: `{"host":"localhost","port":"8083"}`, status: http.StatusCreated, location: clusterPath},
-		{method: http.MethodPut, path: clusterPath, body: `{"host":"localhost","port":"8083"}`, status: http.StatusNoContent},
+		{method: http.MethodPut, path: clusterPath, body: `{"host":"localhost","port":"8083","exclusions":{"classes":["SinkConnector"]}}`, status: http.StatusBadRequest},
+		{method: http.MethodPut, path: clusterPath, body: `{"host":"localhost","port":"8083","tls":{"https":true}}`, status: http.StatusCreated, location: clusterPath},
+		{method: http.MethodPut, path: clusterPath, body: `{"host":"localhost","port":"8083","tls":{"https":true}}`, status: http.StatusNoContent},
 		{method: http.MethodPut, path: clusterPath + "/start", status: http.StatusNoContent},
 		{method: http.MethodPut, path: clusterPath + "/stop", status: http.StatusNoContent},
 		{method: http.MethodPut, path: clusterPath + "/stop", status: http.StatusNoContent},
+		{method: http.MethodPatch, path: clusterPath + "/config", body: `{"dryRun":true,"exclusions":{"names":["source"],"classes":["SinkConnector"]}}`, status: http.StatusNoContent},
+		{method: http.MethodPatch, path: clusterPath + "/config", body: `{"exclusions":{"names":["other"]}}`, status: http.StatusNoContent},
+		{method: http.MethodPatch, path: clusterPath + "/config", body: `{}`, status: http.StatusNoContent},
+		{method: http.MethodPatch, path: clusterPath + "/config", body: `{"dryRun":null}`, status: http.StatusBadRequest},
+		{method: http.MethodPatch, path: clusterPath + "/config", body: `{"dryRun":"false"}`, status: http.StatusBadRequest},
+		{method: http.MethodPatch, path: clusterPath + "/config", body: `{"exclusions":{"names":null}}`, status: http.StatusBadRequest},
+		{method: http.MethodPatch, path: clusterPath + "/config", body: `{"host":"replacement.local"}`, status: http.StatusBadRequest},
+		{method: http.MethodPatch, path: clusterPath + "/config", body: `{"dryRun":false,"exclusions":{"names":["source"],"classes":[" "]}}`, status: http.StatusBadRequest},
+		{method: http.MethodGet, path: "/clusters", status: http.StatusOK, dryRun: true, exclusions: &connectcluster.ExclusionsConfiguration{Names: []string{"other"}, Classes: []string{"SinkConnector"}}},
+		{method: http.MethodPatch, path: clusterPath + "/config", body: `{"dryRun":false}`, status: http.StatusNoContent},
+		{method: http.MethodGet, path: "/clusters", status: http.StatusOK, exclusions: &connectcluster.ExclusionsConfiguration{Names: []string{"other"}, Classes: []string{"SinkConnector"}}},
+		{method: http.MethodPatch, path: clusterPath + "/config", body: `{"exclusions":{"names":[]}}`, status: http.StatusNoContent},
+		{method: http.MethodGet, path: "/clusters", status: http.StatusOK, exclusions: &connectcluster.ExclusionsConfiguration{Classes: []string{"SinkConnector"}}},
 		{method: http.MethodGet, path: "/clusters", status: http.StatusOK},
 		{method: http.MethodPut, path: clusterPath, body: `{"host":"replacement.local","port":"8084"}`, status: http.StatusNoContent},
+		{method: http.MethodPatch, path: clusterPath + "/config", body: `{"exclusions":{"names":["keep-out"]}}`, status: http.StatusNoContent},
+		{method: http.MethodPatch, path: clusterPath + "/config", body: `{"dryRun":true,"exclusions":{"names":["other"],"classes":["SinkConnector"]}}`, status: http.StatusBadRequest},
+		{method: http.MethodGet, path: "/clusters", status: http.StatusOK, exclusions: &connectcluster.ExclusionsConfiguration{Names: []string{"keep-out"}}},
 		{method: http.MethodPut, path: clusterPath + "/start", status: http.StatusNoContent},
 		{method: http.MethodPut, path: clusterPath + "/start", status: http.StatusNoContent},
 		{method: http.MethodPut, path: clusterPath + "/stop", status: http.StatusNoContent},
 		{method: http.MethodDelete, path: clusterPath, status: http.StatusNoContent},
 		{method: http.MethodDelete, path: clusterPath, status: http.StatusNotFound},
+		{method: http.MethodPatch, path: clusterPath + "/config", body: `{"dryRun":true}`, status: http.StatusNotFound},
 		{method: http.MethodPut, path: clusterPath + "/start", status: http.StatusNotFound},
 		{method: http.MethodPut, path: clusterPath + "/stop", status: http.StatusNotFound},
 		{method: http.MethodPost, path: clusterPath + "/start", status: http.StatusMethodNotAllowed},
@@ -78,6 +100,14 @@ func TestClusterRoutesOverHTTP(t *testing.T) {
 			if response.Header.Get("Cache-Control") != "no-store" {
 				t.Fatal("cluster definitions can be cached")
 			}
+			definition := definitions["production/eu west"]
+			if definition.DryRun != test.dryRun {
+				t.Fatalf("expected dryRun=%t in %s", test.dryRun, body)
+			}
+			got := definition.Exclusions
+			if test.exclusions != nil && (!slices.Equal(got.Names, test.exclusions.Names) || !slices.Equal(got.Classes, test.exclusions.Classes)) {
+				t.Fatalf("expected exclusions %+v in %s", *test.exclusions, body)
+			}
 		}
 	}
 }
@@ -86,6 +116,7 @@ func TestClusterRouteAuthenticationPreventsChanges(t *testing.T) {
 	for _, operation := range []struct{ method, path string }{
 		{http.MethodGet, "/clusters"},
 		{http.MethodPut, "/clusters/production"},
+		{http.MethodPatch, "/clusters/production/config"},
 		{http.MethodDelete, "/clusters/production"},
 		{http.MethodPut, "/clusters/production/start"},
 		{http.MethodPut, "/clusters/production/stop"},
@@ -103,7 +134,11 @@ func TestClusterRouteAuthenticationPreventsChanges(t *testing.T) {
 			t.Cleanup(clusterManager.Close)
 			server := NewServer(Components{ConfigurationManager: configurationManager, ClusterManager: clusterManager})
 			for _, authenticated := range []bool{false, true} {
-				request := httptest.NewRequest(operation.method, operation.path, strings.NewReader(`{"host":"replacement.local","port":"8084"}`))
+				body := `{"host":"replacement.local","port":"8084"}`
+				if operation.method == http.MethodPatch {
+					body = `{"dryRun":true}`
+				}
+				request := httptest.NewRequest(operation.method, operation.path, strings.NewReader(body))
 				request.Header.Set("Content-Type", "application/json")
 				if authenticated {
 					request.SetBasicAuth("user", "secret")
@@ -111,7 +146,7 @@ func TestClusterRouteAuthenticationPreventsChanges(t *testing.T) {
 				response := httptest.NewRecorder()
 				server.Handler.ServeHTTP(response, request)
 				if !authenticated {
-					if response.Code != http.StatusUnauthorized || clusterManager.GetClusters()["production"] != connectcluster.DefaultConfiguration() {
+					if response.Code != http.StatusUnauthorized || !reflect.DeepEqual(clusterManager.GetClusters()["production"], connectcluster.DefaultConfiguration()) {
 						t.Fatal("unauthenticated cluster request was allowed or changed configuration")
 					}
 				} else if response.Code != http.StatusOK && response.Code != http.StatusNoContent {

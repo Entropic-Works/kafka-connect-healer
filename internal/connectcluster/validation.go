@@ -32,6 +32,23 @@ func ValidateConfiguration(configuration Configuration) error {
 			return fmt.Errorf("authConfig.password: Basic Auth requires a username and password")
 		}
 	}
+	return validateExclusions(configuration.Exclusions, configuration.TLS.HTTPS)
+}
+
+func validateExclusions(exclusions ExclusionsConfiguration, https bool) error {
+	if len(exclusions.Classes) > 0 && !https {
+		return fmt.Errorf("exclusions.classes: requires tls.https to be true")
+	}
+	for i, name := range exclusions.Names {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("exclusions.names[%d]: connector name must not be blank", i)
+		}
+	}
+	for i, class := range exclusions.Classes {
+		if strings.TrimSpace(class) == "" {
+			return fmt.Errorf("exclusions.classes[%d]: connector class must not be blank", i)
+		}
+	}
 	return nil
 }
 

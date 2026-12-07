@@ -2,8 +2,14 @@
 production:
   host: kafka-connect
   port: "8083"
+  # Uncomment to preview restarts. Set loggingConfig.level to DEBUG in application.yaml.
+  # dryRun: true
   tls:
     https: false
     insecureSkipVerify: false
   authConfig:
     enabled: false
+  # Use exact connector names. Class exclusions require tls.https: true.
+  # exclusions:
+  #   names: [orders-cdc]
+  #   classes: [io.debezium.connector.postgresql.PostgresConnector]
