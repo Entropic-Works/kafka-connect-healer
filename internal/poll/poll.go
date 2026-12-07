@@ -11,6 +11,7 @@ import (
 	"github.com/Entropic-Works/kafka-connect-healer/internal/connectcluster"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/actions"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/backoff"
+	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/exclusions"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/requests"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/poll/status"
 	"github.com/Entropic-Works/kafka-connect-healer/internal/telemetry"
@@ -50,7 +51,7 @@ func (poller *ConnectClusterPoller) Poll(ctx context.Context, configurationManag
 	ticker := time.NewTicker(configuration.PollingBehavior.Interval.Duration())
 	defer ticker.Stop()
 	failedTargets := make(map[actions.RemediationAction]struct{})
-	var restartExclusions exclusionFilter
+	var exclusionFilter exclusions.Filter
 
 	for {
 		select {
@@ -80,8 +81,7 @@ func (poller *ConnectClusterPoller) Poll(ctx context.Context, configurationManag
 			cycleStarted := time.Now()
 			cluster := poller.settings.snapshot()
 			logger := logger.With("dry_run", cluster.DryRun)
-			exclusions := cluster.Exclusions
-			checkClass := len(exclusions.Classes) > 0
+			checkClass := len(cluster.Exclusions.Classes) > 0
 			connectorStatuses, err := status.FindConnectorStatuses(ctx, poller.connectClient, checkClass)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -96,7 +96,7 @@ func (poller *ConnectClusterPoller) Poll(ctx context.Context, configurationManag
 			cycleOutcome := "success"
 			logger.Debug("connector statuses retrieved", "count", len(connectorStatuses))
 			failedTargets = logRecoveries(failedTargets, connectorStatuses, logger)
-			excluded := restartExclusions.findExcluded(exclusions, connectorStatuses, logger)
+			excluded := exclusionFilter.FindExcluded(cluster.Exclusions, connectorStatuses, logger)
 			connectorRemediationActions := poller.planRestarts(connectorStatuses, excluded, checkClass, configuration.PollingBehavior.RestartFailedTasks, logger)
 			logger.Debug("remediation actions determined", "action_count", len(connectorRemediationActions))
 			if poller.backoffHistory.Config.Enabled {
@@ -217,7 +217,7 @@ func logPollingSettings(logger *slog.Logger, message string, configuration confi
 // and which connectors can produce restart actions.
 func (poller *ConnectClusterPoller) planRestarts(
 	statuses map[string]status.ConnectorStatus,
-	excluded map[string]exclusionItem,
+	excluded map[string]exclusions.Match,
 	checkClass, restartTasks bool,
 	logger *slog.Logger,
 ) []actions.RemediationAction {
@@ -238,7 +238,7 @@ func (poller *ConnectClusterPoller) planRestarts(
 		for _, action := range actions.DetermineActionsForConnector(connector, restartTasks, logger) {
 			switch {
 			case matched:
-				action.Logger(logger).Debug("connector excluded from automatic restarts", "matched_by", match.field, "exclusion_value", match.value,
+				action.Logger(logger).Debug("connector excluded from automatic restarts", "matched_by", match.Field, "exclusion_value", match.Value,
 					"decision", "skip", "reason", "excluded")
 			case checkClass && strings.TrimSpace(connector.ConnectorClass) == "":
 				action.Logger(logger).Debug("automatic restarts skipped because connector class is unavailable", "decision", "skip", "reason", "class_unavailable")
