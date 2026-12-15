@@ -1,6 +1,6 @@
 module github.com/Entropic-Works/kafka-connect-healer
 
-go 1.27.4
+go 1.27.5
 
 require (
 	go.opentelemetry.io/contrib/bridges/otelslog v0.21.1
