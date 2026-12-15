@@ -1,6 +1,6 @@
 module github.com/Entropic-Works/kafka-connect-healer/tests/integration
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/containerd/errdefs v1.0.0
